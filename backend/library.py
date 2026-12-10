@@ -3431,10 +3431,11 @@ def _archive_file(video_path: Path, output_dir: str, code: str,
     # 文件已经位于最终归档目录时视为完成，绝不再次推导分段号或改名。
     # 否则它会把自身计入 archived_before，错误地从 CODE.mp4 改成 CODE-cd1.mp4。
     try:
-        if folder.resolve() == target_dir.resolve():
+        if folder.samefile(target_dir):
             _log(f"影片已在最终归档目录，跳过移动和改名：{video_path}")
             return {"archived": video_path.exists(), "moved_original": False,
-                    "target_dir": str(target_dir), "files": [video_path.name]}
+                    "source_is_target": True, "target_dir": str(target_dir),
+                    "files": [video_path.name]}
     except Exception:
         pass
 
@@ -3634,47 +3635,54 @@ def _archive_file(video_path: Path, output_dir: str, code: str,
             "target_dir": str(target_dir), "files": done}
 
 
+def _archive_roots(config: dict) -> set[Path]:
+    paths = [config.get("scrape_output_dir"), *config.get("_exclude_outputs", [])]
+    if config.get("scrape_multi_enabled"):
+        paths.extend(row.get("output_dir") for row in config.get("scrape_directory_pairs") or [])
+    return {Path(path.strip()).resolve() for path in paths if path and path.strip()}
+
+
+def _overlaps_archive(path: Path, roots: set[Path]) -> bool:
+    path = path.resolve()
+    return any(path == root or path in root.parents or root in path.parents for root in roots)
+
+
+def _cleanup_stage(stage: Path, video: Path, code: str, config: dict, target: Path):
+    try:
+        if stage.resolve() == video.parent.resolve() or not stage.is_dir():
+            return
+        if stage.is_symlink() or _overlaps_archive(stage, _archive_roots(config) | {target.resolve()}):
+            _log(f"刮削暂存目录与归档目录重叠或为符号链接，跳过清理：{stage}")
+            return
+        metadata = {f"{video.stem}.nfo", f"{_safe_name(code)}.nfo", "poster.jpg", "fanart.jpg"}
+        entries = list(stage.iterdir())
+        if any(entry.name not in metadata or not entry.is_file() or entry.is_symlink()
+               for entry in entries):
+            _log(f"刮削暂存目录含其他内容，保留目录：{stage}")
+            return
+        for entry in entries:
+            entry.unlink(missing_ok=True)
+        stage.rmdir()
+        _log(f"已清理刮削暂存目录：{stage}")
+    except (OSError, RuntimeError) as exc:
+        _log(f"刮削暂存目录清理已停止：{stage}（{exc}）")
+
+
 def _cleanup_source(video_parent: Path, watch_dir: Path, min_bytes: int,
-                    keep_bytes: int = 300 * 1024 * 1024):
-    """
-    移动走视频后清理原下载位置：
-      - 若视频原本在 watch_dir 下的子目录，只有目录树完全无文件时才删除空目录；
-      - 若还有任何视频、临时文件或未知文件 → 保留目录，不做推断删除；
-      - 若视频直接位于 watch_dir 根目录 → 不删根目录（仅此前已移走视频本体）。
-    """
+                    keep_bytes: int = 300 * 1024 * 1024,
+                    config: Optional[dict] = None):
+    """移动成功后仅移除空的下载子目录。"""
     try:
         watch_dir = watch_dir.resolve()
         parent = video_parent.resolve()
-    except Exception:
-        return
-    if parent == watch_dir or watch_dir not in parent.parents:
-        # 视频直接在根目录，或父目录不在监控目录内：不做整目录删除
-        return
-    # 只要还存在任何视频就保留整个目录，不按大小、命名或“广告”推断删除。
-    # 自动清理可以少做，但不能把短片、命名异常影片或未完成文件随目录误删。
-    try:
-        remaining = [p for p in parent.rglob("*")
-                     if p.is_file() and p.suffix.lower() in VIDEO_EXTS]
-    except Exception as e:
-        # 无法证明目录已经没有正片时，绝不能执行整目录删除。
-        _log(f"检查原目录剩余文件失败，取消清理并保留目录：{parent} — {e}")
-        return
-    if remaining:
-        _log(f"原目录仍有 {len(remaining)} 个视频，安全保留整个目录：{parent.name}")
-        return
-    try:
-        remaining_files = [p for p in parent.rglob("*") if p.is_file()]
-    except Exception as e:
-        _log(f"检查原目录遗留文件失败，取消清理并保留目录：{parent} — {e}")
-        return
-    if remaining_files:
-        _log(f"原目录仍有 {len(remaining_files)} 个未知/附属文件，安全保留整个目录：{parent.name}")
-        return
-    try:
-        shutil.rmtree(parent)
+        if (watch_dir not in parent.parents or video_parent.is_symlink()
+                or _overlaps_archive(parent, _archive_roots(config or {}))):
+            return
+        # rmdir 在操作时验证目录为空，避免扫描后新写入的文件被递归删除。
+        parent.rmdir()
         _log(f"已删除已清空的原下载目录：{parent}")
-    except Exception as e:
-        _log(f"删除原目录失败 {parent}: {e}")
+    except (OSError, RuntimeError) as exc:
+        _log(f"保留原下载目录：{video_parent}（{exc}）")
 
 
 # ─────────────────────────────────────────
@@ -4003,19 +4011,18 @@ async def _process_completed_file(video_path: Path, config: dict,
                            require_sidecars=scrape_meta,
                            keep_actor_images=config.get("scrape_actor_images_in_movie_dir", True),
                            refresh_sidecars=bool(config.get("_force_rescrape")))
-        if mv.get("archived") and mode == "move":
+        if mv.get("archived") and mode == "move" and not mv.get("source_is_target"):
             try:
                 video_path.unlink()
                 mv["moved_original"] = True
-                stage = Path(sidecar_dir)
-                if stage != video_path.parent and stage.exists():
-                    shutil.rmtree(stage)
             except Exception as e:
                 reason, advice = _diagnose_source_remove_error(video_path, e)
                 mv["archived"] = False
                 mv["moved_original"] = False
                 mv["error"] = f"归档已写入但源文件未移动: {reason}；{advice}"
                 _log(mv["error"])
+            else:
+                _cleanup_stage(Path(sidecar_dir), video_path, code, config, Path(mv["target_dir"]))
         record["moved"] = mv.get("archived", False)
         record["archive_error"] = mv.get("error", "")
         record["archive_mode"] = mode
@@ -4033,9 +4040,7 @@ async def _process_completed_file(video_path: Path, config: dict,
                 record["emby_message"] = f"Emby 定向同步异常：{e}"
                 _log(record["emby_message"])
         if mv.get("moved_original"):
-            # 仅 move 模式：原文件已移走，清理原下载目录（含遗留广告/样板文件，连同子目录删除）。
-            # hardlink/copy 模式保留原文件（可继续做种/辅种），绝不删原目录。
-            _cleanup_source(src_parent, watch_dir, min_bytes, keep_bytes)
+            _cleanup_source(src_parent, watch_dir, min_bytes, keep_bytes, config)
     elif not output_dir:
         _log(f"未配置归档目录，仅刮削未归档：{video_path.name}")
         record["note"] = "未配置归档目录，仅刮削未归档"
@@ -4554,15 +4559,18 @@ def ensure_monitor():
 def _jav321_cover_retry_candidates(config: dict) -> list[tuple[dict, Path, str]]:
     """Select failed source files that are still in the watch tree and lack poster."""
     if config.get("scrape_multi_enabled"):
-        return [candidate for row in _directory_configs(config)
-                for candidate in _jav321_cover_retry_candidates({**row, "scrape_multi_enabled": False})]
+        rows = _directory_configs(config)
+        outputs = [row["scrape_output_dir"] for row in rows]
+        return [candidate for row in rows for candidate in _jav321_cover_retry_candidates(
+            {**row, "scrape_multi_enabled": False, "_exclude_outputs": outputs})]
     _load_tasks()
     watch_text = (config.get("scrape_watch_dir") or "").strip()
     if not watch_text:
         return []
     try:
         watch = Path(watch_text).resolve()
-    except OSError:
+        archives = _archive_roots(config)
+    except (OSError, RuntimeError):
         return []
     candidates = []
     for task in _tasks.values():
@@ -4578,7 +4586,8 @@ def _jav321_cover_retry_candidates(config: dict) -> list[tuple[dict, Path, str]]
         path = Path(filepath)
         try:
             resolved = path.resolve()
-            if not path.is_file() or (resolved != watch and watch not in resolved.parents):
+            if (not path.is_file() or watch not in resolved.parents
+                    or _under_any(resolved, archives)):
                 continue
         except OSError:
             continue
@@ -4869,13 +4878,26 @@ async def api_scan_folder(req: ScanRequest):
 async def api_scrape_single(req: ScrapeRequest):
     """手动刮削单个文件，可选移动归档"""
     config = load_config()
+    video_path = Path(req.filepath)
+    if config.get("scrape_multi_enabled"):
+        try:
+            rows = _directory_configs(config)
+            resolved = video_path.resolve()
+            archives = _archive_roots(config)
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        row = next((row for row in rows
+                    if Path(row["scrape_watch_dir"]).resolve() in resolved.parents), None)
+        if req.move and (row is None or _under_any(resolved, archives)):
+            raise HTTPException(status_code=400, detail="只能归档已配置下载目录内的源视频")
+        if row is not None and not _under_any(resolved, archives):
+            config = row
     if req.translate_provider:
         config["scrape_translate_provider"] = req.translate_provider
     result = await _scrape_one(req.filepath, req.overwrite, config)
     if not result.get("success"):
         raise HTTPException(status_code=422, detail=result.get("error", "刮削失败"))
     if req.move and config.get("scrape_output_dir"):
-        video_path = Path(req.filepath)
         code = result.get("code", "") or await _resolve_code(video_path, config)
         folder_code = _archive_folder_code(video_path, code)
         folder_name = _archive_folder_name(
@@ -4901,18 +4923,18 @@ async def api_scrape_single(req: ScrapeRequest):
             keep_bytes=int(config.get("scrape_keep_size_mb", 300)) * 1024 * 1024,
             require_sidecars=True,
             keep_actor_images=config.get("scrape_actor_images_in_movie_dir", True))
-        if mv.get("archived") and requested_mode == "move":
+        if mv.get("archived") and requested_mode == "move" and not mv.get("source_is_target"):
             try:
                 video_path.unlink()
                 mv["moved_original"] = True
-                stage = Path(result.get("sidecar_dir") or video_path.parent)
-                if stage != video_path.parent and stage.exists():
-                    shutil.rmtree(stage)
             except Exception as exc:
                 reason, advice = _diagnose_source_remove_error(video_path, exc)
                 mv["archived"] = False
                 mv["moved_original"] = False
                 mv["error"] = f"归档已写入但源文件未移动: {reason}；{advice}"
+            else:
+                stage = Path(result.get("sidecar_dir") or video_path.parent)
+                _cleanup_stage(stage, video_path, code, config, Path(mv["target_dir"]))
         result["moved"] = mv.get("archived", False)
         result["moved_original"] = mv.get("moved_original", False)
         result["target_dir"] = mv.get("target_dir", "")

@@ -39,13 +39,14 @@ import library
 import actor_scraper
 import auth
 import logging
+from javdb_app import check_app_api
 
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.6.32"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.6.32"
+    _IMAGE_VERSION = "1.4.7"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -242,6 +243,7 @@ class ConfigUpdateRequest(BaseModel):
     javdb_flaresolverr_use_proxy: Optional[bool] = None
     javdb_cookie: Optional[str] = None
     javdb_prefetch_extras: Optional[bool] = None
+    javdb_app_enabled: Optional[bool] = None
     # V1.4.3 FC2 数据源
     fc2_flaresolverr_url: Optional[str] = None
     fc2_flaresolverr_use_proxy: Optional[bool] = None
@@ -267,6 +269,7 @@ class ConfigUpdateRequest(BaseModel):
     show_latest: Optional[bool] = None
     latest_sources: Optional[list[str]] = None
     latest_per_source: Optional[int] = None
+    javdb_latest_mixed: Optional[bool] = None
     latest_limits: Optional[dict] = None
     jackett_enabled: Optional[bool] = None
     jackett_url: Optional[str] = None
@@ -835,6 +838,11 @@ async def api_javdb_test():
         return {"success": True, **result}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"JavDB 诊断失败: {str(e)}")
+
+
+@app.get("/api/javdb/app/test")
+def api_javdb_app_test():
+    return JSONResponse(check_app_api(), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/fc2/test")

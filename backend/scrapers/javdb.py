@@ -16,10 +16,14 @@ JavDB 特有信息（磁力链 magnets / 样品图 samples / 评分人数 score_
 """
 import re
 import asyncio
+from contextlib import AsyncExitStack
+from itertools import zip_longest
 from typing import Optional
+from urllib.parse import urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
+import javdb_app
 from ._fsgate import (flaresolverr_request as _fs_request, fs_candidates as _fs_candidates,
                       normalize_fs_url as _normalize_fs_url, resolved_endpoint as _fs_resolved,
                       discover_auto as _fs_discover,
@@ -27,6 +31,7 @@ from ._fsgate import (flaresolverr_request as _fs_request, fs_candidates as _fs_
 
 JAVDB_BASE = "https://javdb.com"
 SOURCE = "JavDB"
+_MIXED_ZONE_TIMEOUT = 35.0  # Each zone must finish before the combined source timeout.
 
 # 模拟桌面 Chrome 的完整请求头，降低被 WAF 识别为脚本的概率
 HEADERS = {
@@ -125,11 +130,127 @@ def _runtime_options() -> dict:
         return {
             "flaresolverr_url": (cfg.get("javdb_flaresolverr_url") or "").strip(),
             "cookie": (cfg.get("javdb_cookie") or "").strip(),
+            "app_api_enabled": cfg.get("javdb_app_enabled") is True,
+            "latest_mixed": cfg.get("javdb_latest_mixed") is True,
             # FlareSolverr 是否复用主代理（默认是）。某些部署 FlareSolverr 自带出口，应关掉走直连。
             "flaresolverr_use_proxy": cfg.get("javdb_flaresolverr_use_proxy", True),
         }
     except Exception:
         return {"flaresolverr_url": "", "cookie": "", "flaresolverr_use_proxy": True}
+
+
+def app_enabled() -> bool:
+    return bool(_runtime_options().get("app_api_enabled"))
+
+
+def _app_text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _app_code_key(code: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", code.upper())
+
+
+def _app_image(value) -> str:
+    url = _app_text(value)
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+    except ValueError:
+        return ""
+    if (parts.scheme == "https" and parts.netloc.lower() == host
+            and host.endswith((".jdbstatic.com", ".javdb.com"))):
+        return url
+    return ""
+
+
+def _app_row(movie: dict, zone: str = "") -> Optional[dict]:
+    movie_id = _app_text(movie.get("id"))
+    code = _app_text(movie.get("number"))
+    title = _app_text(movie.get("title")) or _app_text(movie.get("origin_title"))
+    cover = _app_image(movie.get("cover_url"))
+    thumb = _app_image(movie.get("thumb_url"))
+    if not re.fullmatch(r"[a-zA-Z0-9]+", movie_id) or not code or not title or not (cover or thumb):
+        return None
+    return {
+        "source": SOURCE, "url": f"{JAVDB_BASE}/v/{movie_id}", "code": code, "title": title,
+        "cover": cover or _hi_res_cover(thumb), "cover_thumb": thumb,
+        "release_date": _app_text(movie.get("release_date")),
+        "javdb_updated_at": _app_text(movie.get("updated_at"))[:10],
+        "javdb_zone": zone or javdb_app.movie_zone(movie) or movie.get("_verified_zone", ""),
+        "has_magnet": str(movie.get("magnets_count", "")).isdigit() and int(movie["magnets_count"]) > 0,
+        "detail_loaded": False,
+    }
+
+
+async def fetch_app_detail(url: str, executable: str) -> Optional[dict]:
+    match = re.fullmatch(r"https?://(?:www\.)?javdb\.com/v/([a-zA-Z0-9]+)(?:[?#].*)?", url)
+    if not match:
+        return None
+    movie_id = match.group(1)
+    movie = await asyncio.to_thread(javdb_app.fetch_detail, executable, movie_id)
+    row = _app_row(movie)
+    if not row or movie.get("id") != movie_id:
+        return None
+
+    actors = movie.get("actors")
+    tags = movie.get("tags")
+    magnets = movie.get("magnets")
+    if not all(isinstance(value, list) for value in (actors, tags, magnets)):
+        return None
+    preview_images = movie.get("preview_images")
+    if preview_images is not None and not isinstance(preview_images, list):
+        return None
+    samples = [
+        _app_image(item.get("large_url")) or _app_image(item.get("thumb_url"))
+        for item in (preview_images or []) if isinstance(item, dict)
+    ]
+    samples = list(dict.fromkeys(url for url in samples if url))[:30]
+    if movie.get("has_preview_images") is True and not samples:
+        return None
+
+    resources = []
+    for item in magnets:
+        info_hash = _app_text(item.get("hash")) if isinstance(item, dict) else ""
+        if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[A-Z2-7]{32})", info_hash):
+            continue
+        size = item.get("size")
+        resources.append({
+            "name": _app_text(item.get("name")) or _app_text(item.get("title")) or row["code"],
+            "link": f"magnet:?xt=urn:btih:{info_hash}",
+            "size": f"{size} MB" if type(size) in (int, float) else _app_text(size),
+            "date": _app_text(item.get("created_at"))[:10],
+            "hd": item.get("hd") in (True, 1, "true", "1"),
+            "subtitle": item.get("cnsub") in (True, 1, "true", "1"),
+        })
+    if (magnets or row["has_magnet"]) and not resources:
+        return None
+
+    duration = movie.get("duration")
+    actor_rows = [{"name": _app_text(item.get("name")), "avatar": _app_image(item.get("avatar_url"))}
+                  for item in actors if isinstance(item, dict) and _app_text(item.get("name"))]
+    if actors and not actor_rows:
+        return None
+    row.update({
+        "duration": f"{duration} 分钟" if type(duration) is int and duration > 0 else _app_text(duration),
+        "director": _app_text(movie.get("director_name")),
+        "studio": _app_text(movie.get("maker_name")),
+        "label": _app_text(movie.get("label_name")),
+        "series": _app_text(movie.get("series_name")),
+        "score": str(movie["score"]) if type(movie.get("score")) in (int, float) else _app_text(movie.get("score")),
+        "actors": actor_rows,
+        "tags": [name for item in tags
+                 if (name := _app_text(item.get("name") if isinstance(item, dict) else item))],
+        "samples": samples,
+        "magnets": resources,
+        "has_magnet": bool(resources),
+        "description": next((_app_text(movie.get(key)) for key in ("description", "summary", "synopsis")
+                             if _app_text(movie.get(key))), ""),
+        "detail_loaded": True,
+    })
+    return row
 
 
 
@@ -195,8 +316,14 @@ async def _fetch_via_flaresolverr(url: str, flaresolverr_url: str, proxy: Option
                              max_timeout=40000, read_timeout=70.0, priority=priority)
 
 
+def _direct_client(proxy: Optional[str], cookies: dict) -> httpx.AsyncClient:
+    return httpx.AsyncClient(headers=HEADERS, cookies=cookies, proxy=proxy or None,
+                             timeout=20, follow_redirects=True)
+
+
 async def _fetch_html(url: str, proxy: Optional[str], opts: Optional[dict] = None,
-                      retries: int = 2, priority: int = PRIO_LATEST) -> tuple[str, int, str]:
+                      retries: int = 2, priority: int = PRIO_LATEST,
+                      direct_client: Optional[httpx.AsyncClient] = None) -> tuple[str, int, str]:
     """
     取单页 HTML。优先 FlareSolverr，其次增强 httpx（带 Cookie/请求头/重试）。
     返回 (html, status_code, error_msg)。命中 CF 盾时 error_msg 标记 'cf_challenge'。
@@ -205,7 +332,7 @@ async def _fetch_html(url: str, proxy: Optional[str], opts: Optional[dict] = Non
     cookies = _merge_cookies(opts.get("cookie", ""))
     flaresolverr = opts.get("flaresolverr_url", "")
     # 设置页留空 → 自动探测本机/同宿主机的 FlareSolverr（带缓存/负缓存，探不到则回退直连）
-    if not flaresolverr:
+    if not flaresolverr and direct_client is None:
         flaresolverr = await _fs_discover()
     if flaresolverr:
         # FlareSolverr 用的代理：默认复用主代理；关掉则让其走自身网络出口（直连）
@@ -236,16 +363,15 @@ async def _fetch_html(url: str, proxy: Optional[str], opts: Optional[dict] = Non
             return html, status or 200, "cf_challenge"
         return html, status or 200, ""
 
-    proxy_arg = proxy or None
     last_err = ""
     last_status = 0
     for attempt in range(retries + 1):
         try:
-            async with httpx.AsyncClient(
-                headers=HEADERS, cookies=cookies, proxy=proxy_arg,
-                timeout=20, follow_redirects=True,
-            ) as client:
-                resp = await client.get(url)
+            if direct_client is None:
+                async with _direct_client(proxy, cookies) as client:
+                    resp = await client.get(url)
+            else:
+                resp = await direct_client.get(url)
             last_status = resp.status_code
             if resp.status_code != 200:
                 last_err = f"HTTP {resp.status_code}"
@@ -351,7 +477,7 @@ def _parse_list(html: str) -> list[dict]:
 
 
 async def _fetch_list_only(list_url_builder, proxy, max_results, max_pages=20,
-                           priority=PRIO_LATEST, with_status=False):
+                           priority=PRIO_LATEST, with_status=False, reuse_connection=False):
     opts = _runtime_options()
     # 走 FlareSolverr 时每页都很慢（浏览器渲染+过盾），只抓 1 页（约 28-40 条，足够首页/首屏），
     # 避免多页累加超过单源超时被整体丢弃；直连（增强 httpx）则保持原页数上限。
@@ -359,38 +485,43 @@ async def _fetch_list_only(list_url_builder, proxy, max_results, max_pages=20,
         max_pages = 1
     all_items, seen = [], set()
     result_status = "ok"
-    for page in range(1, max_pages + 1):
-        page_url = list_url_builder(page)
-        html, status, err = await _fetch_html(page_url, proxy, opts, priority=priority)
-        if err:
-            print(f"[JavDB] list page{page} 失败: {err} (HTTP {status}) {page_url}")
-            result_status = ("partial" if all_items else
-                             "cf_challenge" if err == "cf_challenge" else "error")
-            break
-        page_items = _parse_list(html)
-        if not page_items:
-            page_kind = _inspect_page(html).get("kind") if html else ""
-            if page_kind:
-                result_status = "partial" if all_items else page_kind
-            elif not html:
-                result_status = "partial" if all_items else "empty_response"
-            elif html and re.search(r'href=["\'][^"\']*/v/', html, re.IGNORECASE):
-                result_status = "partial" if all_items else "parse_error"
-            break
-        added = 0
-        for it in page_items:
-            key = (it.get("code") or it.get("url")).upper()
-            if key in seen:
-                continue
-            seen.add(key)
-            all_items.append(it)
-            added += 1
-            if len(all_items) >= max_results:
+    async with AsyncExitStack() as stack:
+        fetch_options = {}
+        if reuse_connection and not opts.get("flaresolverr_url"):
+            opts["flaresolverr_url"] = await _fs_discover()
+            if not opts["flaresolverr_url"]:
+                cookies = _merge_cookies(opts.get("cookie", ""))
+                fetch_options["direct_client"] = await stack.enter_async_context(_direct_client(proxy, cookies))
+        for page in range(1, max_pages + 1):
+            page_url = list_url_builder(page)
+            html, status, err = await _fetch_html(page_url, proxy, opts, priority=priority, **fetch_options)
+            if err:
+                print(f"[JavDB] list page{page} 失败: {err} (HTTP {status}) {page_url}")
+                result_status = ("partial" if all_items else
+                                 "cf_challenge" if err == "cf_challenge" else "error")
                 break
-        if len(all_items) >= max_results:
-            break
-        if added < 10:
-            break
+            page_items = _parse_list(html)
+            if not page_items:
+                page_kind = _inspect_page(html).get("kind") if html else ""
+                if page_kind:
+                    result_status = "partial" if all_items else page_kind
+                elif not html:
+                    result_status = "partial" if all_items else "empty_response"
+                elif html and re.search(r'href=["\'][^"\']*/v/', html, re.IGNORECASE):
+                    result_status = "partial" if all_items else "parse_error"
+                break
+            added = 0
+            for it in page_items:
+                key = (it.get("code") or it.get("url")).upper()
+                if key in seen:
+                    continue
+                seen.add(key)
+                all_items.append(it)
+                added += 1
+                if len(all_items) >= max_results:
+                    break
+            if len(all_items) >= max_results or added < 10:
+                break
     result = all_items[:max_results]
     return (result, result_status) if with_status else result
 
@@ -399,21 +530,24 @@ async def _fetch_list_only(list_url_builder, proxy, max_results, max_pages=20,
 # 列表级搜索
 # ──────────────────────────────────────────────
 async def search_list(query: str, mode: str, proxy: Optional[str] = None, max_results: int = 300) -> list[dict]:
-    f = "actor" if mode == "actor" else "all"
-    search_base = f"{JAVDB_BASE}/search?q={query}&f={f}"
-
-    def build(page):
-        return search_base if page == 1 else f"{search_base}&page={page}"
-
-    # 番号搜索结果通常很少，限制页数
-    pages = 2 if mode == "code" else 20
-    return await _fetch_list_only(build, proxy, max_results, max_pages=pages,
-                                   priority=PRIO_SEARCH)
+    rows, _ = await search_list_status(query, mode, proxy, max_results)
+    return rows
 
 
 async def search_list_status(query: str, mode: str, proxy: Optional[str] = None,
                              max_results: int = 300) -> tuple[list[dict], str]:
-    """The monitor needs the request/parse outcome when a list is empty."""
+    """Return list results and the source status needed by the monitor."""
+    if mode != "actor" and app_enabled():
+        limit = min(max_results, 40) if mode == "code" else max_results
+        movies = await asyncio.to_thread(javdb_app.fetch_search, query, limit)
+        rows = [row for movie in movies if (row := _app_row(movie))]
+        if mode == "code":
+            normalized = _app_code_key(query)
+            rows = [row for row in rows if _app_code_key(row["code"]) == normalized]
+            if len(rows) == 1:
+                return rows, "ok"
+        elif rows and len(rows) == len(movies):
+            return rows, "ok"
     f = "actor" if mode == "actor" else "all"
     search_base = f"{JAVDB_BASE}/search?q={query}&f={f}"
     return await _fetch_list_only(
@@ -426,19 +560,65 @@ async def search_list_status(query: str, mode: str, proxy: Optional[str] = None,
 # 首页最新片源
 # ──────────────────────────────────────────────
 async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list[dict]:
+    if max_results <= 0:
+        return []
+    prefer_app = app_enabled()
+    if max_results == 1 or not _runtime_options().get("latest_mixed"):
+        return await _latest_for_zone("censored", proxy, max_results, prefer_app)
+
+    # Keep one page available from each zone when the other zone is unavailable.
+    first_page = min(max_results, 40)
+    coded, uncoded = await asyncio.gather(
+        asyncio.wait_for(
+            _latest_for_zone("censored", proxy, max(first_page, (max_results + 1) // 2), prefer_app),
+            timeout=_MIXED_ZONE_TIMEOUT,
+        ),
+        asyncio.wait_for(
+            _latest_for_zone("uncensored", proxy, max(first_page, max_results // 2), prefer_app),
+            timeout=_MIXED_ZONE_TIMEOUT,
+        ),
+        return_exceptions=True,
+    )
+    mixed = {}
+    for pair in zip_longest(coded if isinstance(coded, list) else [],
+                            uncoded if isinstance(uncoded, list) else []):
+        for row in pair:
+            if row:
+                key = _app_code_key(row.get("code", "")) or row["url"]
+                mixed.setdefault(key, row)
+    rows = list(mixed.values())[:max_results]
+    # Use update dates only when both sets share that ordering information.
+    if rows and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", row.get("javdb_updated_at") or "") for row in rows):
+        rows.sort(key=lambda row: row["javdb_updated_at"], reverse=True)
+    return rows
+
+
+async def _latest_for_zone(zone: str, proxy: Optional[str], max_results: int,
+                           prefer_app: bool) -> list[dict]:
+    app_rows = {}
+    if prefer_app:
+        movies = await asyncio.to_thread(javdb_app.fetch_latest, max_results, zone=zone)
+        for movie in movies:
+            if row := _app_row(movie, zone):
+                key = _app_code_key(row["code"]) or row["url"]
+                app_rows.setdefault(key, row)
+        if len(app_rows) >= max_results:
+            return list(app_rows.values())[:max_results]
     pages = max(3, min(max_results // 28 + 2, 8))
 
     def build(page):
-        # 最新有码列表
-        return f"{JAVDB_BASE}/censored?sort_type=0" + ("" if page == 1 else f"&page={page}")
+        return f"{JAVDB_BASE}/{zone}?sort_type=0" + ("" if page == 1 else f"&page={page}")
     items = await _fetch_list_only(build, proxy, max_results, max_pages=pages,
-                                   priority=PRIO_LATEST)
-    if not items:
-        # 兜底用首页
+                                   priority=PRIO_LATEST, reuse_connection=True)
+    if items:
+        for item in items:
+            item["javdb_zone"] = zone
+    elif zone == "censored":
+        # 常规首页仍可作为有码列表失败时的最后回退，分区由条目本身决定。
         items = await _fetch_list_only(
             lambda p: JAVDB_BASE + ("" if p == 1 else f"/?page={p}"),
-            proxy, max_results, max_pages=pages, priority=PRIO_LATEST)
-    return items
+            proxy, max_results, max_pages=pages, priority=PRIO_LATEST, reuse_connection=True)
+    return items if len(items) >= len(app_rows) else list(app_rows.values())
 
 
 # ──────────────────────────────────────────────

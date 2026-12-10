@@ -125,6 +125,69 @@ class ScrapeDirectoryTests(unittest.TestCase):
             asyncio.run(library._process_completed_file(Path("ABC-123.mp4"), config))
         scrape.assert_awaited_once_with("ABC-123.mp4", overwrite=True, config=config)
 
+    def test_move_preserves_monthly_archive_inside_staging_directory(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            watch, other_watch = root / "downloads", root / "other-downloads"
+            video = watch / "ABC-123.mp4"
+            stage = watch / "ABC-123"
+            archive = stage / "library"
+            previous = archive / "202610" / "XYZ-456" / "XYZ-456.mp4"
+            previous.parent.mkdir(parents=True)
+            previous.write_bytes(b"existing archive")
+            other_watch.mkdir()
+            video.write_bytes(b"new download")
+            for name in ("ABC-123.nfo", "poster.jpg", "fanart.jpg"):
+                (stage / name).write_bytes(b"metadata")
+            config = {"scrape_multi_enabled": True, "archive_mode": "move",
+                      "scrape_directory_pairs": [
+                          {"watch_dir": str(watch), "output_dir": str(root / "archive")},
+                          {"watch_dir": str(other_watch), "output_dir": str(archive)}]}
+            row = library._directory_configs(config)[0]
+            self.assertEqual(library._flat_sidecar_dir(video, "ABC-123", row), stage)
+            scraped = {"success": True, "code": "ABC-123", "sidecar_dir": str(stage)}
+            with mock.patch.object(library, "_scrape_one", mock.AsyncMock(return_value=scraped)):
+                result = asyncio.run(library._process_completed_file(video, row))
+            self.assertTrue(result["moved"])
+            self.assertFalse(video.exists())
+            self.assertEqual((Path(result["target_dir"]) / video.name).read_bytes(), b"new download")
+            self.assertEqual(previous.read_bytes(), b"existing archive")
+
+    def test_move_preserves_video_already_in_its_final_directory(self):
+        with tempfile.TemporaryDirectory() as raw:
+            archive = Path(raw) / "archive"
+            folder = archive / "ABC-123"
+            folder.mkdir(parents=True)
+            video = folder / "ABC-123.mp4"
+            video.write_bytes(b"archived video")
+            result = asyncio.run(library._process_completed_file(video, {
+                "scrape_output_dir": str(archive), "archive_mode": "move",
+                "archive_by_month": False, "scrape_meta_enabled": False}))
+            self.assertTrue(result["moved"])
+            self.assertEqual(video.read_bytes(), b"archived video")
+
+    def test_single_archive_uses_matching_directory_instead_of_legacy_output(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            watch, output = root / "watch", root / "output"
+            watch.mkdir()
+            video = watch / "ABC-123.mp4"
+            video.write_bytes(b"download")
+            for name in ("ABC-123.nfo", "poster.jpg", "fanart.jpg"):
+                (watch / name).write_bytes(b"metadata")
+            legacy = root / "legacy"
+            config = {"scrape_multi_enabled": True, "scrape_output_dir": str(legacy),
+                      "archive_by_month": False, "scrape_directory_pairs": [
+                          {"watch_dir": str(watch), "output_dir": str(output)}]}
+            scraped = {"success": True, "code": "ABC-123"}
+            with mock.patch.object(library, "load_config", return_value=config), \
+                    mock.patch.object(library, "_scrape_one", mock.AsyncMock(return_value=scraped)):
+                result = asyncio.run(library.api_scrape_single(
+                    library.ScrapeRequest(filepath=str(video), move=True)))
+            self.assertTrue(result["moved"])
+            self.assertEqual((output / "ABC-123" / video.name).read_bytes(), b"download")
+            self.assertFalse(legacy.exists())
+
     def test_force_updates_existing_sidecars_without_duplicate_video(self):
         for mode in ("hardlink", "copy"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as raw:

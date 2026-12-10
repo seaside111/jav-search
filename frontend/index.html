@@ -636,7 +636,7 @@
     </select>
     <button class="btn" id="searchBtn" onclick="doSearch()">搜索</button>
   </div>
-  <div class="version-chip" id="versionChip" title="当前版本">v1.4.6.32</div>
+  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7</div>
   <button class="btn-icon" onclick="openTasks()">任务</button>
   <button class="btn-icon" onclick="openSettings()">
     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -770,6 +770,20 @@
         </div>
 
         <div class="setting-group">
+          <h3>JavDB App API</h3>
+          <div class="setting-row">
+            <label class="source-chk"><input type="checkbox" id="cfgJavdbAppEnabled"> 优先使用 App API</label>
+            <span class="setting-hint">有 CLI 登录会话时，首页、影片搜索和详情优先使用 App API。查询失败时回退到网页。</span>
+          </div>
+          <div class="setting-row">
+            <label class="setting-label" for="btnJavdbAppTest">登录与列表测试</label>
+            <button class="btn" id="btnJavdbAppTest" type="button" onclick="testJavdbApp()">检测登录并测试列表</button>
+            <span class="setting-hint">先在运行后端的环境中执行 <code>javdb auth login</code>。测试使用该 CLI 会话查询最新列表。</span>
+          </div>
+          <div class="setting-hint" id="javdbAppTestResult" role="status"></div>
+        </div>
+
+        <div class="setting-group">
           <h3>FC2 数据源</h3>
           <div class="setting-row">
             <label class="setting-label">FlareSolverr 地址</label>
@@ -836,6 +850,15 @@
           <div class="setting-row">
             <label class="setting-label">首页最新数量 · JavBus</label>
             <input class="setting-input" id="cfgLatestJavbus" type="number" value="100" min="12" max="300" step="12">
+          </div>
+          <div class="setting-row">
+            <label class="setting-label" for="cfgLatestJavdb">首页最新数量 · JavDB</label>
+            <input class="setting-input" id="cfgLatestJavdb" type="number" value="40" min="12" max="200">
+            <span class="setting-hint">直连可抓取多页。手动配置 FlareSolverr 地址时，每个分区最多抓一页。</span>
+          </div>
+          <div class="setting-row">
+            <label class="source-chk"><input type="checkbox" id="cfgLatestJavdbMixed"> 首页合并 JavDB 有码和无码</label>
+            <span class="setting-hint">两个分区共用上面的数量上限。无码分区可能需要登录。</span>
           </div>
           <div class="setting-row">
             <label class="setting-label">首页最新数量 · AVSOX</label>
@@ -1343,6 +1366,9 @@ let latestLoadToken = 0;
 let latestCodeIndex = {};
 let configuredSources = [];        // 配置里启用的全部刮削来源（详情补抓也只使用这些来源）
 let configuredLatestSources = [];  // 配置里启用的首页最新来源
+let configuredLatestJavdbLimit = 40;
+let configuredJavdbAppEnabled = false;
+let configuredLatestJavdbMixed = false;
 // V1.4.3：走 FlareSolverr 的「慢源」（详情按需单条补全，不批量预取，避免压垮 FlareSolverr）
 let lazyDetailSources = [];
 // 条目的主来源是否属于慢源（合并卡的主来源是 JavBus 等快源 → 不算慢）
@@ -1871,6 +1897,10 @@ function gotoPage(p) {
   showPage(p);
 }
 
+function javdbZoneLabel(zone) {
+  return ({ censored: '有码', uncensored: '无码', western: '欧美', fc2: 'FC2' })[zone] || '';
+}
+
 // 卡片正文（可在详情补全后单独重渲染，不影响 footer / 资源抽屉 / 翻译态）
 function cardBodyInner(m, idx) {
   const actors = (m.actors || []).slice(0, 6).map(a => `
@@ -1889,9 +1919,11 @@ function cardBodyInner(m, idx) {
   const workType = m.detail_loaded && (m.actors || []).length
     ? `<span class="tag" title="依据 JavDB 详情标签和演员数区分">${isSolo || (m.actors || []).length === 1 ? '单体作品' : '多人作品'}</span>`
     : '';
+  const zone = javdbZoneLabel(m.javdb_zone);
+  const zoneBadge = zone ? `<span class="tag" title="JavDB 分区">${escHtml(zone)}</span>` : '';
 
   const metaRows = [
-    ['发行', m.release_date], ['时长', m.duration], ['导演', m.director],
+    ['发行', m.release_date], ['更新', m.javdb_updated_at], ['时长', m.duration], ['导演', m.director],
     ['出品', m.studio], ['发行商', m.label], ['系列', m.series],
   ].filter(([,v]) => v).map(([label, value]) =>
     `<div class="meta-row"><span class="meta-label">${label}</span><span class="meta-value">${escHtml(value)}</span></div>`
@@ -1906,7 +1938,7 @@ function cardBodyInner(m, idx) {
     <div class="card-title" onclick="openDetail(${idx})" title="点击查看详情">${escHtml(m.title || '')}</div>
     ${metaRows ? `<div class="card-meta">${metaRows}</div>` : ''}
     ${actors ? `<div class="actors-row">${actors}</div>` : ''}
-    ${tags || workType ? `<div class="tags-row">${workType}${tags}</div>` : ''}
+    ${zoneBadge || tags || workType ? `<div class="tags-row">${zoneBadge}${workType}${tags}</div>` : ''}
     ${desc}`;
 }
 
@@ -2416,7 +2448,7 @@ function mergeExtraDetail(m, d, source, resolvedUrl) {
   if (!m || !d) return;
   // 补充来源不覆盖主来源的标题/封面，只填主来源欠缺的详情字段。
   const scalarFields = ['description', 'release_date', 'duration', 'director', 'studio',
-    'label', 'series', 'score', 'score_count'];
+    'label', 'series', 'score', 'score_count', 'javdb_zone', 'javdb_updated_at'];
   scalarFields.forEach(key => { if (!m[key] && d[key]) m[key] = d[key]; });
   ['actors', 'tags', 'samples', 'magnets'].forEach(key => {
     if ((!m[key] || !m[key].length) && d[key] && d[key].length) m[key] = d[key];
@@ -2481,7 +2513,8 @@ function buildDetailContent(m, idx) {
   const scoreText = m.score ? (m.score + (m.score_count ? ` (${m.score_count}人评)` : '')) : '';
   const srcText = (m.sources && m.sources.length > 1) ? m.sources.join(' / ') : (m.source || '');
   const metaItems = [
-    ['番号', m.code], ['发行日期', m.release_date], ['时长', m.duration],
+    ['番号', m.code], ['JavDB 分区', javdbZoneLabel(m.javdb_zone)], ['发行日期', m.release_date],
+    ['JavDB 更新日期', m.javdb_updated_at], ['时长', m.duration],
     ['导演', m.director], ['出品商', m.studio], ['发行商', m.label],
     ['系列', m.series], ['评分', scoreText], ['来源', srcText],
   ].filter(([,v]) => v).map(([k, v]) =>
@@ -2670,6 +2703,7 @@ async function openSettings() {
     document.getElementById('cfgJavdbFlare').value  = cfg.javdb_flaresolverr_url || '';
     document.getElementById('cfgJavdbFlareProxy').checked = cfg.javdb_flaresolverr_use_proxy !== false;
     document.getElementById('cfgJavdbCookie').value = cfg.javdb_cookie || '';
+    document.getElementById('cfgJavdbAppEnabled').checked = cfg.javdb_app_enabled === true;
     // V1.4.3 FC2 数据源
     document.getElementById('cfgFc2Flare').value  = cfg.fc2_flaresolverr_url || '';
     document.getElementById('cfgFc2FlareProxy').checked = cfg.fc2_flaresolverr_use_proxy !== false;
@@ -2683,6 +2717,8 @@ async function openSettings() {
     document.getElementById('cfgShowLatest').checked = cfg.show_latest !== false;
     const ll = cfg.latest_limits || {};
     document.getElementById('cfgLatestJavbus').value = ll.javbus || 100;
+    document.getElementById('cfgLatestJavdb').value  = ll.javdb || cfg.latest_per_source || 40;
+    document.getElementById('cfgLatestJavdbMixed').checked = cfg.javdb_latest_mixed === true;
     document.getElementById('cfgLatestAvsox').value  = ll.avsox || 40;
     document.getElementById('cfgLatestFc2').value    = ll.fc2 || 60;
     translateProviderConfigs = JSON.parse(JSON.stringify(cfg.translate_provider_configs || {}));
@@ -3230,6 +3266,30 @@ async function testJavdb() {
   }
 }
 
+async function testJavdbApp() {
+  const button = document.getElementById('btnJavdbAppTest');
+  const result = document.getElementById('javdbAppTestResult');
+  button.disabled = true;
+  result.textContent = '正在检测登录并查询列表…';
+  try {
+    const response = await fetch(`${API}/api/javdb/app/test`, { cache: 'no-store' });
+    if (!response.ok) throw new Error();
+    const data = await safeJson(response);
+    const messages = {
+      cli_missing: '后端未找到 javdb-cli。请将 javdb 放到后端的 PATH 中。',
+      auth_unavailable: '登录验证失败。请在后端环境运行 javdb auth check，按提示登录或检查网络。',
+      list_unavailable: '登录已验证。最新列表请求失败。',
+      list_empty: '登录已验证。最新列表返回 0 条。',
+      ready: `登录已验证。最新列表返回 ${data.count} 条，用时 ${data.elapsed_ms} 毫秒。`,
+    };
+    result.textContent = messages[data.status] || '测试未完成，请重试。';
+  } catch {
+    result.textContent = '测试未完成，请重试。';
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // FC2（fc2ppvdb）连通诊断（1.4.3）
 async function testFc2() {
   const box = document.getElementById('fc2TestResult');
@@ -3314,6 +3374,7 @@ async function saveSettings(refreshMonitor = true) {
   let maxResults = parseInt(document.getElementById('cfgMaxResults').value) || 300;
   maxResults = Math.max(12, Math.min(maxResults, 500));
   const latJb = Math.max(12, Math.min(parseInt(document.getElementById('cfgLatestJavbus').value) || 100, 300));
+  const latJdb = Math.max(12, Math.min(parseInt(document.getElementById('cfgLatestJavdb').value) || 40, 200));
   const latAv = Math.max(12, Math.min(parseInt(document.getElementById('cfgLatestAvsox').value) || 40, 200));
   const latFc2 = Math.max(12, Math.min(parseInt(document.getElementById('cfgLatestFc2').value) || 60, 100));
   const fc2PrefetchCount = Math.max(0, Math.min(parseInt(document.getElementById('cfgFc2PrefetchCount').value) || 0, 60));
@@ -3325,6 +3386,7 @@ async function saveSettings(refreshMonitor = true) {
     javdb_flaresolverr_url: document.getElementById('cfgJavdbFlare').value.trim(),
     javdb_flaresolverr_use_proxy: document.getElementById('cfgJavdbFlareProxy').checked,
     javdb_cookie: document.getElementById('cfgJavdbCookie').value.trim(),
+    javdb_app_enabled: document.getElementById('cfgJavdbAppEnabled').checked,
     // V1.4.3 FC2 数据源
     fc2_flaresolverr_url: document.getElementById('cfgFc2Flare').value.trim(),
     fc2_flaresolverr_use_proxy: document.getElementById('cfgFc2FlareProxy').checked,
@@ -3337,7 +3399,8 @@ async function saveSettings(refreshMonitor = true) {
     max_results: maxResults,
     show_latest: document.getElementById('cfgShowLatest').checked,
     latest_sources: sources,
-    latest_limits: { javbus: latJb, javdb: 40, avsox: latAv, avmoo: 40, fc2: latFc2 },
+    javdb_latest_mixed: document.getElementById('cfgLatestJavdbMixed').checked,
+    latest_limits: { javbus: latJb, javdb: latJdb, avsox: latAv, avmoo: 40, fc2: latFc2 },
     default_translate_provider: document.getElementById('cfgDefaultProvider').value,
     translate_provider_configs: translateProviderConfigs,
     translate_timeout_seconds: Math.max(5, Math.min(120, parseInt(document.getElementById('cfgTranslateTimeout').value, 10) || 30)),
@@ -3419,9 +3482,16 @@ async function saveSettings(refreshMonitor = true) {
     const data = await safeJson(resp);
     if (data.success) {
       const latestSourcesChanged = JSON.stringify(configuredLatestSources) !== JSON.stringify(payload.latest_sources);
+      const latestJavdbSettingsChanged = payload.latest_sources.includes('javdb') &&
+        (configuredLatestJavdbLimit !== payload.latest_limits.javdb ||
+         configuredJavdbAppEnabled !== payload.javdb_app_enabled ||
+         configuredLatestJavdbMixed !== payload.javdb_latest_mixed);
       configuredSources = payload.sources;
       configuredLatestSources = payload.latest_sources;
-      if (latestSourcesChanged && isHomeLatest && payload.show_latest) loadLatest();
+      configuredLatestJavdbLimit = payload.latest_limits.javdb;
+      configuredJavdbAppEnabled = payload.javdb_app_enabled;
+      configuredLatestJavdbMixed = payload.javdb_latest_mixed;
+      if ((latestSourcesChanged || latestJavdbSettingsChanged) && isHomeLatest && payload.show_latest) loadLatest();
       msg.style.color = 'var(--green)';
       msg.textContent = '✓ 设置已保存';
       setTimeout(() => { msg.textContent = ''; }, 3000);
@@ -3529,7 +3599,7 @@ function mergeLatestBatch(items) {
       }
       // 补充缺失字段（不覆盖已有）
       for (const k of ['cover', 'title', 'release_date', 'duration', 'director',
-                       'studio', 'label', 'series', 'score', 'score_count']) {
+                        'studio', 'label', 'series', 'score', 'score_count', 'javdb_zone', 'javdb_updated_at']) {
         if (!cur[k] && it[k]) cur[k] = it[k];
       }
       for (const k of ['actors', 'tags', 'samples', 'magnets']) {
@@ -3549,6 +3619,9 @@ function saveLatestCache() {
   try {
     sessionStorage.setItem(_LATEST_CACHE_KEY, JSON.stringify({
       ts: Date.now(), results: currentResults, page: currentPage, sources: configuredLatestSources,
+      javdbLimit: configuredLatestJavdbLimit,
+      javdbAppEnabled: configuredJavdbAppEnabled,
+      javdbMixed: configuredLatestJavdbMixed,
     }));
   } catch (e) { /* 配额满等忽略 */ }
 }
@@ -3559,6 +3632,10 @@ function tryRestoreLatest() {
     const c = JSON.parse(raw);
     if (!c || !c.results || !c.results.length) return false;
     if (JSON.stringify(c.sources) !== JSON.stringify(configuredLatestSources)) return false;
+    if (configuredLatestSources.includes('javdb') &&
+        ((c.javdbLimit ?? 40) !== configuredLatestJavdbLimit ||
+         (c.javdbAppEnabled ?? false) !== configuredJavdbAppEnabled ||
+         (c.javdbMixed ?? false) !== configuredLatestJavdbMixed)) return false;
     if (Date.now() - (c.ts || 0) > _LATEST_CACHE_TTL) return false;
     // 恢复状态
     isHomeLatest = true;
@@ -3686,6 +3763,9 @@ async function loadRuntimeConfig() {
     configuredLatestSources = (cfg.latest_sources && cfg.latest_sources.length)
       ? cfg.latest_sources
       : configuredSources;
+    configuredLatestJavdbLimit = Number(cfg.latest_limits?.javdb || cfg.latest_per_source) || 40;
+    configuredJavdbAppEnabled = cfg.javdb_app_enabled === true;
+    configuredLatestJavdbMixed = cfg.javdb_latest_mixed === true;
     // 慢源（走 FlareSolverr）：配了 FlareSolverr 时，JavDB/FC2 详情改为点开按需补全。
     // FC2 始终需要 FlareSolverr；二者任一配了 FlareSolverr 即视为慢源开启。
     const fsOn = !!((cfg.javdb_flaresolverr_url || '').trim() || (cfg.fc2_flaresolverr_url || '').trim());
@@ -3700,7 +3780,7 @@ async function checkVersion() {
   try {
     const resp = await fetch(`${API}/api/version`, { cache: 'no-store' });
     const d = await safeJson(resp);
-      chip.textContent = 'v' + (d.current || '1.4.6.32');
+      chip.textContent = 'v' + (d.current || '1.4.7');
     if (d.update_available && d.latest) {
       chip.classList.add('has-update', 'clickable');
       chip.title = `发现新版本 ${d.latest}（当前 v${d.current}）— 点击查看`;

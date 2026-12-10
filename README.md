@@ -122,6 +122,14 @@ FlareSolverr（依次试容器名 / `host.docker.internal` / 网桥网关 / `127
 
 ---
 
+### JavDB App API 登录与列表测试
+
+在「设置 → JavDB App API」可检测 JavDB 登录状态，并试抓最新有码列表。登录后勾选「优先使用 App API」，可将其用于 JavDB 首页最新列表、影片搜索和详情。影片分区已确认时显示有码、无码等标记。发行日期、更新日期、演员、样品图与简介随上游字段显示。会话缺失、请求失败或数据无法使用时会回退到网页路径。
+
+勾选「首页合并 JavDB 有码和无码」后，首页会同时取两个分区，按番号去重后合并显示，两类内容共用 JavDB 首页的数量上限。各分区独立回退；遇到无码网页要求登录时，可用已登录的 App API 会话或现有网页 Cookie。
+
+直接运行后端时，将 [javdb-cli v0.8.5](https://github.com/FlanChanXwO/javdb-cli/releases/tag/v0.8.5) 的 `javdb` 加入后端账户的 PATH，然后用同一个账户在终端运行 `javdb auth login`。Docker 部署可将同架构的 Linux 版二进制挂载到 `/usr/local/bin/javdb`，将私有会话目录挂载到 `/root/.javdb-cli`。容器启动后用 `docker compose exec jav-search javdb auth login` 完成登录，再回设置页测试。
+
 ## 登录认证（环境变量）
 
 网页需登录才能访问，账号密码在 docker-compose 的 `environment` 中设置，不开放注册。

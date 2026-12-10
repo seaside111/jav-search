@@ -12,6 +12,7 @@ import asyncio
 import re
 from typing import Optional
 
+from javdb_app import LATEST_APP_TIMEOUT, logged_in_cli
 from . import javbus, javdb, avsox, avmoo, fc2, dmm, jav321
 from . import _detailcache
 
@@ -105,6 +106,7 @@ def _merge_lists(lists_by_source: list[tuple[str, list[dict]]]) -> list[dict]:
                     ex.setdefault("source_urls", {})[item["source"]] = item.get("url", "")
                 # 补充缺失的标量字段（含 1.4.2 新增的评分人数）
                 for f in ("cover", "title", "release_date", "score", "score_count",
+                           "javdb_zone", "javdb_updated_at",
                           "duration", "director", "studio", "label", "series"):
                     if not ex.get(f) and item.get(f):
                         ex[f] = item[f]
@@ -158,7 +160,10 @@ async def search(
         mod = SOURCE_MODULES.get(src)
         if not mod:
             continue
-        tasks.append(_run_source(src, mod.search_list(query, mode, proxy, max_results), _PER_SOURCE_TIMEOUT))
+        timeout = _PER_SOURCE_TIMEOUT
+        if src == "javdb" and javdb.app_enabled():
+            timeout += LATEST_APP_TIMEOUT
+        tasks.append(_run_source(src, mod.search_list(query, mode, proxy, max_results), timeout))
         labels.append(src)
 
     paired = await asyncio.gather(*tasks, return_exceptions=True)
@@ -196,6 +201,8 @@ async def search_source_status(query: str, mode: str, source: str,
         return [], "invalid"
     timeout = (_PER_SOURCE_TIMEOUT_DETAIL
                if source in _FLARESOLVERR_SOURCES else _PER_SOURCE_TIMEOUT)
+    if source == "javdb" and javdb.app_enabled():
+        timeout += LATEST_APP_TIMEOUT
     lookup_limit = (max(max_results, _CODE_LOOKUP_FIRST)
                     if mode == SEARCH_MODE_CODE else max_results)
     lookup_limit = min(lookup_limit, _CODE_LOOKUP_MAX) if mode == SEARCH_MODE_CODE else lookup_limit
@@ -269,10 +276,12 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
     # 是否启用了 FlareSolverr（影响走 FlareSolverr 的来源 JavDB/FC2 的并发与超时）
     # 含「自动探测」：地址留空但已自动探到本机 FlareSolverr 时，同样按走 FS 处理（串行+放宽超时）
     flaresolverr_on = False
+    prefer_javdb_app = False
     try:
         from config_manager import load as load_config
         from ._fsgate import auto_endpoint as _fs_auto
         _cfg = load_config()
+        prefer_javdb_app = _cfg.get("javdb_app_enabled") is True
         flaresolverr_on = bool((_cfg.get("javdb_flaresolverr_url") or "").strip()
                                or (_cfg.get("fc2_flaresolverr_url") or "").strip()
                                or _fs_auto())
@@ -298,6 +307,23 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
         mod = SOURCE_MODULES.get(source) or DETAIL_FALLBACK_MODULES.get(source)
         if not mod or not url:
             return result(None, "invalid")
+        if source == "javdb" and prefer_javdb_app:
+            app_detail = None
+            async with sem:
+                executable = await asyncio.to_thread(logged_in_cli)
+                if executable:
+                    app_cache_key = f"javdb-app:{url}"
+                    app_detail = _detailcache.get(app_cache_key)
+                    if not identity_ok(app_detail):
+                        app_detail = await javdb.fetch_app_detail(url, executable)
+                        if identity_ok(app_detail):
+                            _detailcache.put(app_cache_key, app_detail)
+            if identity_ok(app_detail):
+                web_detail = _detailcache.get(url)
+                if web_detail and _normalize_code(web_detail.get("code", "")) == _normalize_code(app_detail["code"]):
+                    app_detail = {**web_detail, **{key: value for key, value in app_detail.items()
+                                                  if value or not web_detail.get(key)}}
+                return result(app_detail, "ok")
         # 缓存命中即直接返回——前台预抓/点开详情/刮削回源共用这份缓存，
         # 「后台已抓过的内容刮削直接拿，没抓过才真去抓」。
         cached = _detailcache.get(url)
@@ -364,7 +390,10 @@ async def get_latest(
         if not mod or not hasattr(mod, "get_latest"):
             continue
         lim = int(limits.get(src, per_source))
-        tasks.append(_run_source(src, mod.get_latest(proxy, lim), _PER_SOURCE_TIMEOUT_LATEST))
+        timeout = _PER_SOURCE_TIMEOUT_LATEST
+        if src == "javdb" and javdb.app_enabled():
+            timeout += LATEST_APP_TIMEOUT
+        tasks.append(_run_source(src, mod.get_latest(proxy, lim), timeout))
         labels.append(src)
 
     paired = await asyncio.gather(*tasks, return_exceptions=True)

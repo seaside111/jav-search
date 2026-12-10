@@ -17,6 +17,7 @@ DEFAULT_CONFIG = {
     "javdb_flaresolverr_use_proxy": True, # FlareSolverr 是否复用主代理；其自带出口（如 WARP）时应关掉走直连
     "javdb_cookie": "",                  # 手动填入浏览器导出的 JavDB Cookie（如 cf_clearance=xxx; _jdb_session=yyy）
     "javdb_prefetch_extras": False,      # 兼容旧配置；首页不再自动预取 JavDB 补充详情
+    "javdb_app_enabled": False,
     # V1.4.3：FC2-PPV 数据源（fc2ppvdb.com，强制 Cloudflare Turnstile，必须走 FlareSolverr）
     "fc2_flaresolverr_url": "",          # FC2 专用 FlareSolverr 地址；留空则复用 javdb_flaresolverr_url
     "fc2_flaresolverr_use_proxy": True,  # FlareSolverr 是否复用主代理；其自带出口时关掉走直连
@@ -51,6 +52,7 @@ DEFAULT_CONFIG = {
     "show_latest": True,                 # 未搜索时首页是否展示最新片源
     "latest_sources": ["javbus", "javdb"],  # 首页最新片源取自哪些来源
     "latest_per_source": 40,             # 默认每来源条数（未在 latest_limits 指定时用）
+    "javdb_latest_mixed": False,
     "latest_limits": {                   # 各来源最新片源抓取上限（可单独调节）
         "javbus": 100,
         "javdb": 40,
