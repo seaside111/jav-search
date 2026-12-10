@@ -1,10 +1,20 @@
 # ── JAV Search — Dockerfile ──
+FROM --platform=$BUILDPLATFORM golang:1.27.3-bookworm AS javdb-app-build
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /src
+COPY backend/javdb_native/go.mod backend/javdb_native/go.sum ./
+RUN go mod download
+COPY backend/javdb_native/main.go ./
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-$(go env GOARCH)} \
+    go build -mod=readonly -trimpath -ldflags="-s -w" -o /javdb-app-client .
+
 FROM python:3.11-slim
 
 # Release builds write the Git tag into the image so /api/version always reports
 # the same version as the image tag. It is intentionally not a runtime ENV:
 # Portainer may retain old container environment variables during a recreate.
-ARG JAV_SEARCH_VERSION=1.4.7
+ARG JAV_SEARCH_VERSION=1.4.7.1
 
 # 设置工作目录
 WORKDIR /app
@@ -15,6 +25,8 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 # 复制后端代码
 COPY backend/ /app/backend/
+COPY --from=javdb-app-build /javdb-app-client /app/backend/javdb-app-client
+COPY backend/javdb_native/LICENSE.sdk /usr/share/doc/jav-search/javdb-app-sdk.LICENSE
 
 # 复制前端
 COPY frontend/ /app/frontend/

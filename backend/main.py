@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response as FastResp
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 # 确保 backend 目录在 Python 路径中
 sys.path.insert(0, str(Path(__file__).parent))
@@ -39,14 +39,14 @@ import library
 import actor_scraper
 import auth
 import logging
-from javdb_app import check_app_api
+from javdb_app import check_app_api, clear_session, load_session, login_and_test, probe_app_api
 
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7"
+    _IMAGE_VERSION = "1.4.7.1"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.1"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -845,6 +845,27 @@ def api_javdb_app_test():
     return JSONResponse(check_app_api(), headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/javdb/app/probe")
+def api_javdb_app_probe():
+    return JSONResponse(probe_app_api(), headers={"Cache-Control": "no-store"})
+
+
+class JavdbAppLoginRequest(BaseModel):
+    username: str
+    password: SecretStr
+
+
+@app.post("/api/javdb/app/login")
+def api_javdb_app_login(req: JavdbAppLoginRequest):
+    result = login_and_test(req.username, req.password.get_secret_value())
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/javdb/app/session")
+def api_javdb_app_logout():
+    return JSONResponse(clear_session(), headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/fc2/test")
 async def api_fc2_test():
     """
@@ -971,6 +992,7 @@ async def api_get_config():
     config = load_config()
     # 脱敏返回（隐藏密钥）
     safe_config = dict(config)
+    safe_config["javdb_app_session_saved"] = load_session() is not None
     for key in ["baidu_secret_key", "aliyun_access_key_secret", "jackett_api_key", "qb_password", "tr_password", "javdb_cookie", "fc2_cookie", "dmm_api_id", "dmm_affiliate_id", "emby_api_key"]:
         if safe_config.get(key):
             v = safe_config[key]

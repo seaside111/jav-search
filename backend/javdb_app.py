@@ -1,54 +1,121 @@
-"""Read JavDB App API data through the backend's javdb-cli session."""
+"""Own JavDB App API authentication and requests for JAV Search."""
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+import hashlib
 import json
+import os
 from pathlib import Path
-import shutil
 import subprocess
+import tempfile
 from time import perf_counter
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import config_manager
 
 LATEST_APP_TIMEOUT = 5.0
+ZONES = ("censored", "uncensored")
 
 
-def _run_cli(executable: str, *arguments: str, timeout: float = 12) -> bytes:
-    result = subprocess.run(
-        [executable, *arguments],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        check=False,
-    )
-    return result.stdout if result.returncode == 0 else b""
+@dataclass(frozen=True)
+class Session:
+    host: str
+    device_id: str
+    token: str = field(repr=False)
+    username: str = field(default="", repr=False)
+
+    @property
+    def cache_key(self) -> str:
+        return hashlib.sha256(self.token.encode()).hexdigest()[:16]
 
 
-def _read_cli_json(executable: str, *arguments: str, timeout: float = 12) -> dict:
-    flags = list(arguments)
-    flags.insert(flags.index("--") if "--" in flags else len(flags), "--json")
-    raw = _run_cli(executable, *flags, timeout=timeout)
-    data = json.loads(raw) if raw else {}
-    return data if isinstance(data, dict) else {}
+def _session_path() -> Path:
+    return config_manager.CONFIG_PATH.with_name("javdb-app-session.json")
 
 
-def _browse_recent(executable: str, page: int, limit: int, timeout: float = 12,
-                   *, zone: str = "censored") -> dict:
-    return _read_cli_json(
-        executable, "browse", "--zone", zone, "--sort", "update",
-        "--order", "desc", "--page", str(page), "--limit", str(limit), timeout=timeout,
-    )
+def _valid_session(host, device_id, token, username="") -> Session | None:
+    if not all(isinstance(value, str) and value for value in (host, device_id, token)):
+        return None
+    try:
+        url = urlsplit(host)
+    except ValueError:
+        return None
+    if url.scheme != "https" or not url.hostname or url.username or url.password:
+        return None
+    return Session(host, device_id, token, username if isinstance(username, str) else "")
 
 
-def logged_in_cli() -> str | None:
-    executable = shutil.which("javdb")
-    if executable:
-        try:
-            accounts = _run_cli(executable, "auth", "list", timeout=1)
-            if any(line.startswith(b"*\t") and line.endswith(b"\thas_token=true")
-                   for line in accounts.splitlines()):
-                return executable
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+def load_session() -> Session | None:
+    try:
+        data = json.loads(_session_path().read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return _valid_session(data.get("host"), data.get("device_id"), data.get("token"), data.get("username"))
+    except (OSError, ValueError):
+        pass
     return None
+
+
+def _save_session(session: Session) -> None:
+    path = _session_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".javdb-app-", delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            json.dump(asdict(session), handle)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def clear_session() -> dict:
+    try:
+        _session_path().unlink(missing_ok=True)
+    except OSError:
+        return {"status": "session_save_failed", "logged_in": bool(load_session())}
+    return {"status": "login_required", "logged_in": False}
+
+
+def _client_path() -> Path:
+    suffix = ".exe" if os.name == "nt" else ""
+    return Path(__file__).with_name("javdb-app-client" + suffix)
+
+
+def _request(operation: str, session: Session | None = None, *, timeout: float = 6, **fields) -> dict:
+    executable = _client_path()
+    payload = {
+        **({"host": session.host, "device_id": session.device_id, "token": session.token} if session else {}),
+        **fields,
+        "operation": operation,
+        "timeout_ms": max(1, int(timeout * 1000)),
+        "proxy": config_manager.load().get("proxy") or "",
+    }
+    try:
+        result = subprocess.run(
+            [str(executable)], input=json.dumps(payload).encode(), stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=timeout + 0.25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+        )
+        if not result.returncode:
+            data = json.loads(result.stdout)
+            if isinstance(data, dict):
+                return data
+    except FileNotFoundError:
+        return {"status": "client_unavailable"}
+    except subprocess.TimeoutExpired:
+        return {"status": "request_timeout"}
+    except (OSError, ValueError):
+        pass
+    return {"status": "request_failed"}
+
+
+def _browse_recent(session: Session, page: int, limit: int, timeout: float = 6,
+                   *, zone: str = "censored") -> dict:
+    return _request("browse", session, zone=zone, page=page, limit=limit, timeout=timeout)
 
 
 def movie_zone(movie: dict) -> str:
@@ -64,58 +131,42 @@ def movie_zone(movie: dict) -> str:
 def _collect_movies(fetch_page, max_results: int, deadline: float) -> list[dict]:
     movies = {}
     page_limit = min(40, max_results)
-    try:
-        for page in range(1, max_results + 1):
-            remaining = deadline - perf_counter()
-            if remaining <= 0:
-                break
-            result = fetch_page(page, page_limit, remaining)
-            rows = result.get("movies")
-            if not isinstance(rows, list):
-                return []
-            count = len(movies)
-            for row in rows:
-                if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
-                    movies.setdefault(row["id"], row)
-            if len(movies) >= max_results:
-                return list(movies.values())[:max_results]
-            if len(movies) == count:
-                break
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return []
+    for page in range(1, max_results + 1):
+        remaining = deadline - perf_counter()
+        if remaining <= 0:
+            break
+        rows = fetch_page(page, page_limit, remaining).get("movies")
+        if not isinstance(rows, list):
+            return []
+        count = len(movies)
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
+                movies.setdefault(row["id"], row)
+        if len(movies) >= max_results:
+            return list(movies.values())[:max_results]
+        if len(movies) == count:
+            break
     return list(movies.values())
 
 
 def fetch_latest(max_results: int, *, zone: str = "censored") -> list[dict]:
-    deadline = perf_counter() + LATEST_APP_TIMEOUT
-    executable = logged_in_cli()
-    if not executable or max_results <= 0:
+    session = load_session()
+    if not session or max_results <= 0:
         return []
     return _collect_movies(
-        lambda page, limit, remaining: _browse_recent(executable, page, limit, remaining, zone=zone),
-        max_results, deadline,
+        lambda page, limit, remaining: _browse_recent(session, page, limit, remaining, zone=zone),
+        max_results, perf_counter() + LATEST_APP_TIMEOUT,
     )
 
 
 def fetch_search(query: str, max_results: int) -> list[dict]:
-    # The CLI auto-detects URLs and file paths as reverse image search inputs.
-    if not query or "/" in query or "\\" in query or "\x00" in query:
-        return []
-    try:
-        if Path(query).is_file():
-            return []
-    except OSError:
+    session = load_session()
+    if not session or not query or max_results <= 0:
         return []
     deadline = perf_counter() + LATEST_APP_TIMEOUT
-    executable = logged_in_cli()
-    if not executable or max_results <= 0:
-        return []
 
     def search(zone, page, limit, remaining):
-        return _read_cli_json(
-            executable, "search", "--type", "movie", "--zone", zone,
-            "--page", str(page), "--limit", str(limit), "--", query, timeout=remaining,
-        )
+        return _request("search", session, query=query, zone=zone, page=page, limit=limit, timeout=remaining)
 
     movies = _collect_movies(
         lambda page, limit, remaining: search("all", page, limit, remaining),
@@ -123,14 +174,11 @@ def fetch_search(query: str, max_results: int) -> list[dict]:
     )
     unknown = {movie["id"]: movie for movie in movies if not movie_zone(movie)}
     zone_ids = {}
-    for zone in ("censored", "uncensored"):
+    for zone in ZONES:
         remaining = deadline - perf_counter()
         if not unknown or remaining <= 0:
             break
-        try:
-            rows = search(zone, 1, min(max_results, 40), remaining).get("movies")
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            break
+        rows = search(zone, 1, min(max_results, 40), remaining).get("movies")
         if isinstance(rows, list):
             zone_ids[zone] = {
                 row["id"] for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)
@@ -143,36 +191,77 @@ def fetch_search(query: str, max_results: int) -> list[dict]:
     return movies
 
 
-def fetch_detail(executable: str, movie_id: str) -> dict:
+def fetch_detail(session: Session, movie_id: str) -> dict:
+    result = _request("detail", session, movie_id=movie_id, timeout=LATEST_APP_TIMEOUT)
+    movie = result.get("movie")
+    return movie if isinstance(movie, dict) else {}
+
+
+def _test_lists(session: Session) -> dict:
+    def check(zone: str) -> dict:
+        start = perf_counter()
+        response = _browse_recent(session, 1, 20, zone=zone)
+        movies = response.get("movies")
+        if not isinstance(movies, list):
+            return {"status": "request_failed"}
+        return {"status": "ok", "count": len(movies), "elapsed_ms": round((perf_counter() - start) * 1000)}
+
+    with ThreadPoolExecutor(max_workers=len(ZONES)) as workers:
+        zones = dict(zip(ZONES, workers.map(check, ZONES)))
+    status = "ready" if any(zone["status"] == "ok" for zone in zones.values()) else "list_unavailable"
+    return {"status": status, "logged_in": True, "zones": zones}
+
+
+def login_and_test(username: str, password: str) -> dict:
+    username = username.strip()
+    if not username or not password or len(username) > 254 or len(password) > 1024:
+        return {"status": "credentials_required", "logged_in": False}
+    previous = load_session()
+    device_id = previous.device_id if previous else str(uuid4())
+    result = _request(
+        "login", timeout=14, username=username, password=password,
+        device_id=device_id, host=previous.host if previous else "",
+    )
+    status = result.get("status")
+    if status != "ok":
+        known_failures = {
+            "client_unavailable", "route_unavailable", "login_rejected", "login_http_error",
+            "login_transport_error", "login_timeout", "request_timeout",
+        }
+        output = {"status": status if status in known_failures else "login_failed", "logged_in": False}
+        if status == "login_http_error" and isinstance(result.get("http_status"), int):
+            output["http_status"] = result["http_status"]
+        return output
+    session = _valid_session(result.get("host"), device_id, result.get("token"), username)
+    if not session:
+        return {"status": "login_failed", "logged_in": False}
     try:
-        return _read_cli_json(executable, "detail", "--id", "--magnets", movie_id, timeout=LATEST_APP_TIMEOUT)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {}
+        _save_session(session)
+    except OSError:
+        return {"status": "session_save_failed", "logged_in": False}
+    return _test_lists(session)
+
+
+def probe_app_api() -> dict:
+    current = load_session()
+    result = _request(
+        "probe", timeout=8, device_id=current.device_id if current else str(uuid4()),
+        host=current.host if current else "",
+    )
+    status = result.get("status")
+    if status == "route_ok":
+        return {"status": status, "host": result.get("host", ""), "elapsed_ms": result.get("elapsed_ms", 0)}
+    return {"status": status if status in ("client_unavailable", "request_timeout") else "route_unavailable"}
 
 
 def check_app_api() -> dict:
-    executable = shutil.which("javdb")
-    if executable is None:
-        return {"status": "cli_missing", "logged_in": False}
-
-    try:
-        auth = _read_cli_json(executable, "auth", "check")
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {"status": "auth_unavailable", "logged_in": False}
-    if auth.get("ok") is not True:
-        return {"status": "auth_unavailable", "logged_in": False}
-
-    start = perf_counter()
-    try:
-        result = _browse_recent(executable, 1, 40)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        result = {}
-    movies = result.get("movies")
-    if not isinstance(movies, list):
-        return {"status": "list_unavailable", "logged_in": True}
-    return {
-        "status": "ready" if movies else "list_empty",
-        "logged_in": True,
-        "count": len(movies),
-        "elapsed_ms": round((perf_counter() - start) * 1000),
-    }
+    session = load_session()
+    if not session:
+        return {"status": "login_required", "logged_in": False}
+    status = _request("check", session).get("status")
+    if status != "ok":
+        return {
+            "status": "client_unavailable" if status == "client_unavailable" else "auth_unavailable",
+            "logged_in": False,
+        }
+    return _test_lists(session)

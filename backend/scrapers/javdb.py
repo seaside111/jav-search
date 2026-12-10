@@ -185,12 +185,12 @@ def _app_row(movie: dict, zone: str = "") -> Optional[dict]:
     }
 
 
-async def fetch_app_detail(url: str, executable: str) -> Optional[dict]:
+async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dict]:
     match = re.fullmatch(r"https?://(?:www\.)?javdb\.com/v/([a-zA-Z0-9]+)(?:[?#].*)?", url)
     if not match:
         return None
     movie_id = match.group(1)
-    movie = await asyncio.to_thread(javdb_app.fetch_detail, executable, movie_id)
+    movie = await asyncio.to_thread(javdb_app.fetch_detail, session, movie_id)
     row = _app_row(movie)
     if not row or movie.get("id") != movie_id:
         return None

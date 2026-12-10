@@ -12,7 +12,7 @@ import asyncio
 import re
 from typing import Optional
 
-from javdb_app import LATEST_APP_TIMEOUT, logged_in_cli
+from javdb_app import LATEST_APP_TIMEOUT, load_session
 from . import javbus, javdb, avsox, avmoo, fc2, dmm, jav321
 from . import _detailcache
 
@@ -309,15 +309,15 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
             return result(None, "invalid")
         if source == "javdb" and prefer_javdb_app:
             app_detail = None
-            async with sem:
-                executable = await asyncio.to_thread(logged_in_cli)
-                if executable:
-                    app_cache_key = f"javdb-app:{url}"
-                    app_detail = _detailcache.get(app_cache_key)
-                    if not identity_ok(app_detail):
-                        app_detail = await javdb.fetch_app_detail(url, executable)
-                        if identity_ok(app_detail):
-                            _detailcache.put(app_cache_key, app_detail)
+            session = load_session()
+            if session:
+                app_cache_key = f"javdb-app:{session.cache_key}:{url}"
+                app_detail = _detailcache.get(app_cache_key)
+                if not identity_ok(app_detail):
+                    async with sem:
+                        app_detail = await javdb.fetch_app_detail(url, session)
+                    if identity_ok(app_detail):
+                        _detailcache.put(app_cache_key, app_detail)
             if identity_ok(app_detail):
                 web_detail = _detailcache.get(url)
                 if web_detail and _normalize_code(web_detail.get("code", "")) == _normalize_code(app_detail["code"]):

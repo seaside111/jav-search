@@ -636,7 +636,7 @@
     </select>
     <button class="btn" id="searchBtn" onclick="doSearch()">搜索</button>
   </div>
-  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7</div>
+  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.1</div>
   <button class="btn-icon" onclick="openTasks()">任务</button>
   <button class="btn-icon" onclick="openSettings()">
     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -773,12 +773,23 @@
           <h3>JavDB App API</h3>
           <div class="setting-row">
             <label class="source-chk"><input type="checkbox" id="cfgJavdbAppEnabled"> 优先使用 App API</label>
-            <span class="setting-hint">有 CLI 登录会话时，首页、影片搜索和详情优先使用 App API。查询失败时回退到网页。</span>
+            <span class="setting-hint">登录后，首页、影片搜索和详情可优先使用 App API。查询失败时回退到网页。</span>
           </div>
           <div class="setting-row">
-            <label class="setting-label" for="btnJavdbAppTest">登录与列表测试</label>
-            <button class="btn" id="btnJavdbAppTest" type="button" onclick="testJavdbApp()">检测登录并测试列表</button>
-            <span class="setting-hint">先在运行后端的环境中执行 <code>javdb auth login</code>。测试使用该 CLI 会话查询最新列表。</span>
+            <label class="setting-label" for="cfgJavdbAppUsername">JavDB 用户名或邮箱</label>
+            <input class="setting-input" id="cfgJavdbAppUsername" type="text" autocomplete="off">
+          </div>
+          <div class="setting-row">
+            <label class="setting-label" for="cfgJavdbAppPassword">JavDB 密码</label>
+            <input class="setting-input" id="cfgJavdbAppPassword" type="password" autocomplete="off">
+          </div>
+          <div class="setting-row">
+            <div class="sources-check">
+              <button class="btn" id="btnJavdbAppTest" type="button" onclick="testJavdbApp()">登录并测试</button>
+              <button class="btn" id="btnJavdbAppProbe" type="button" onclick="testJavdbApp(false, true)">测试 App API 网络</button>
+              <button class="btn" id="btnJavdbAppLogout" type="button" onclick="testJavdbApp(true)">清除登录</button>
+            </div>
+            <span class="setting-hint">登录成功后会话保存在本机配置目录。留空账号和密码可复测已有会话。</span>
           </div>
           <div class="setting-hint" id="javdbAppTestResult" role="status"></div>
         </div>
@@ -2704,6 +2715,8 @@ async function openSettings() {
     document.getElementById('cfgJavdbFlareProxy').checked = cfg.javdb_flaresolverr_use_proxy !== false;
     document.getElementById('cfgJavdbCookie').value = cfg.javdb_cookie || '';
     document.getElementById('cfgJavdbAppEnabled').checked = cfg.javdb_app_enabled === true;
+    document.getElementById('javdbAppTestResult').textContent =
+      cfg.javdb_app_session_saved ? '已保存登录会话。' : '';
     // V1.4.3 FC2 数据源
     document.getElementById('cfgFc2Flare').value  = cfg.fc2_flaresolverr_url || '';
     document.getElementById('cfgFc2FlareProxy').checked = cfg.fc2_flaresolverr_use_proxy !== false;
@@ -3266,27 +3279,70 @@ async function testJavdb() {
   }
 }
 
-async function testJavdbApp() {
+async function testJavdbApp(clear = false, probe = false) {
   const button = document.getElementById('btnJavdbAppTest');
+  const logout = document.getElementById('btnJavdbAppLogout');
+  const network = document.getElementById('btnJavdbAppProbe');
   const result = document.getElementById('javdbAppTestResult');
+  const usernameField = document.getElementById('cfgJavdbAppUsername');
+  const passwordField = document.getElementById('cfgJavdbAppPassword');
+  const username = usernameField.value.trim();
+  const password = passwordField.value;
+  const login = !clear && !probe && Boolean(username || password);
+  if (login && !(username && password)) {
+    result.textContent = '请填写 JavDB 账号和密码。';
+    return;
+  }
+  const action = clear ? 'session' : probe ? 'probe' : login ? 'login' : 'test';
+  const options = { method: clear ? 'DELETE' : login ? 'POST' : 'GET', cache: 'no-store' };
+  if (login) {
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify({ username, password });
+  }
+  if (login || clear) passwordField.value = '';
   button.disabled = true;
-  result.textContent = '正在检测登录并查询列表…';
+  logout.disabled = true;
+  network.disabled = true;
+  result.textContent = clear ? '正在清除登录…' : probe ? '正在检查 App API 线路…' : '正在验证登录并查询有码和无码列表…';
   try {
-    const response = await fetch(`${API}/api/javdb/app/test`, { cache: 'no-store' });
+    const response = await fetch(`${API}/api/javdb/app/${action}`, options);
     if (!response.ok) throw new Error();
     const data = await safeJson(response);
     const messages = {
-      cli_missing: '后端未找到 javdb-cli。请将 javdb 放到后端的 PATH 中。',
-      auth_unavailable: '登录验证失败。请在后端环境运行 javdb auth check，按提示登录或检查网络。',
-      list_unavailable: '登录已验证。最新列表请求失败。',
-      list_empty: '登录已验证。最新列表返回 0 条。',
-      ready: `登录已验证。最新列表返回 ${data.count} 条，用时 ${data.elapsed_ms} 毫秒。`,
+      credentials_required: '请填写有效的 JavDB 账号和密码。',
+      login_required: clear ? '已清除登录会话。' : '请填写 JavDB 账号和密码后登录。',
+      login_failed: '登录失败。请核对 JavDB 账号和密码，并检查网络。',
+      login_rejected: 'JavDB 已收到请求并拒绝登录。请核对用户名或注册邮箱、密码及账号验证状态。',
+      login_http_error: `登录接口返回 HTTP ${data.http_status || '错误'}。请检查网络出口或代理。`,
+      login_transport_error: '已找到 App API 线路，但未收到有效的登录响应。请检查网络出口或代理。',
+      login_timeout: '已找到 App API 线路，但登录请求超时。',
+      route_unavailable: '无法从后端连到 JavDB App API。请检查部署环境的网络或项目代理。',
+      route_ok: `App API 线路可达。${data.host ? ` ${data.host}（${data.elapsed_ms} 毫秒）` : ''}此操作仅测试网络。`,
+      request_timeout: 'App API 请求超时。请检查部署环境的网络或项目代理。',
+      client_unavailable: '当前部署缺少内置 JavDB 客户端，请重新构建项目镜像。',
+      auth_unavailable: '会话验证失败。请检查网络或重新登录。',
+      session_save_failed: clear ? '清除会话失败。请检查配置目录权限。' : '无法保存会话。请检查配置目录权限。',
     };
-    result.textContent = messages[data.status] || '测试未完成，请重试。';
+    if (data.logged_in && data.zones) {
+      const report = [['censored', '有码'], ['uncensored', '无码']].map(([zone, label]) => {
+        const test = data.zones[zone];
+        return test?.status === 'ok' ? `${label} ${test.count} 条（${test.elapsed_ms} 毫秒）` : `${label}查询失败`;
+      });
+      result.textContent = `登录成功。最新列表测试：${report.join('，')}。`;
+    } else {
+      result.textContent = messages[data.status] || '测试未完成，请重试。';
+    }
+    if ((login && data.logged_in) || (clear && data.status === 'login_required')) {
+      usernameField.value = '';
+      try { sessionStorage.removeItem(_LATEST_CACHE_KEY); } catch {}
+      if (isHomeLatest && configuredJavdbAppEnabled) loadLatest();
+    }
   } catch {
     result.textContent = '测试未完成，请重试。';
   } finally {
     button.disabled = false;
+    logout.disabled = false;
+    network.disabled = false;
   }
 }
 
@@ -3780,7 +3836,7 @@ async function checkVersion() {
   try {
     const resp = await fetch(`${API}/api/version`, { cache: 'no-store' });
     const d = await safeJson(resp);
-      chip.textContent = 'v' + (d.current || '1.4.7');
+      chip.textContent = 'v' + (d.current || '1.4.7.1');
     if (d.update_available && d.latest) {
       chip.classList.add('has-update', 'clickable');
       chip.title = `发现新版本 ${d.latest}（当前 v${d.current}）— 点击查看`;
