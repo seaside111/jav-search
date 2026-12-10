@@ -16,19 +16,21 @@ import (
 )
 
 type request struct {
-	Operation string `json:"operation"`
-	Username  string `json:"username"`
-	Password  string `json:"password"`
-	Token     string `json:"token"`
-	Host      string `json:"host"`
-	DeviceID  string `json:"device_id"`
-	Proxy     string `json:"proxy"`
-	Zone      string `json:"zone"`
-	Page      int    `json:"page"`
-	Limit     int    `json:"limit"`
-	Query     string `json:"query"`
-	MovieID   string `json:"movie_id"`
-	TimeoutMS int    `json:"timeout_ms"`
+	Operation  string `json:"operation"`
+	Username   string `json:"username"`
+	Password   string `json:"password"`
+	Captcha    string `json:"captcha"`
+	CaptchaKey string `json:"captcha_key"`
+	Token      string `json:"token"`
+	Host       string `json:"host"`
+	DeviceID   string `json:"device_id"`
+	Proxy      string `json:"proxy"`
+	Zone       string `json:"zone"`
+	Page       int    `json:"page"`
+	Limit      int    `json:"limit"`
+	Query      string `json:"query"`
+	MovieID    string `json:"movie_id"`
+	TimeoutMS  int    `json:"timeout_ms"`
 }
 
 type response map[string]any
@@ -51,7 +53,17 @@ func failed(err error) response {
 func loginFailure(err error) response {
 	var auth *javdb.AuthRequired
 	var apiError *javdb.APIError
-	if errors.As(err, &auth) || errors.As(err, &apiError) {
+	if errors.As(err, &auth) {
+		apiError = &auth.API
+	}
+	if apiError != nil || errors.As(err, &apiError) {
+		action := strings.ToLower(apiError.Action)
+		if action == "upgraderequired" {
+			return response{"status": "upgrade_required"}
+		}
+		if strings.Contains(action, "captcha") {
+			return response{"status": "captcha_invalid"}
+		}
 		return response{"status": "login_rejected"}
 	}
 	var networkError net.Error
@@ -75,9 +87,12 @@ func send(req request) response {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	if req.Operation == "captcha" || req.Operation == "login" {
+		return submitAuth(ctx, req)
+	}
 	host := req.Host
-	if req.Operation == "login" || req.Operation == "probe" {
-		if req.DeviceID == "" || (req.Operation == "login" && (req.Username == "" || req.Password == "")) {
+	if req.Operation == "probe" {
+		if req.DeviceID == "" {
 			return response{"status": "invalid_request"}
 		}
 		probeContext, finishProbe := context.WithTimeout(ctx, 6*time.Second)
@@ -88,21 +103,13 @@ func send(req request) response {
 		if err != nil {
 			return response{"status": "route_unavailable"}
 		}
-		if req.Operation == "probe" {
-			endpoint, err := url.Parse(selected.Host)
-			if err != nil {
-				return response{"status": "route_unavailable"}
-			}
-			return response{"status": "route_ok", "host": endpoint.Hostname(), "elapsed_ms": selected.Latency.Milliseconds()}
+		endpoint, err := url.Parse(selected.Host)
+		if err != nil {
+			return response{"status": "route_unavailable"}
 		}
-		host = selected.Host
-		if deadline, ok := ctx.Deadline(); ok {
-			timeout = time.Until(deadline)
-			if timeout <= 0 {
-				return response{"status": "login_timeout"}
-			}
-		}
-	} else if host == "" || req.Token == "" || req.DeviceID == "" {
+		return response{"status": "route_ok", "host": endpoint.Hostname(), "elapsed_ms": selected.Latency.Milliseconds()}
+	}
+	if host == "" || req.Token == "" || req.DeviceID == "" {
 		return response{"status": "auth_required"}
 	}
 	client, err := javdb.New(
@@ -114,12 +121,6 @@ func send(req request) response {
 	}
 
 	switch req.Operation {
-	case "login":
-		token, err := client.Login(ctx, req.Username, req.Password)
-		if err != nil {
-			return loginFailure(err)
-		}
-		return response{"status": "ok", "host": host, "token": token}
 	case "check":
 		if err := client.CheckAuth(ctx); err != nil {
 			return failed(err)
@@ -141,13 +142,16 @@ func send(req request) response {
 			return failed(err)
 		}
 		return response{"status": "ok", "movies": listOrEmpty(result.Movies())}
-	case "detail":
+	case "detail", "preview":
 		movie, err := client.MovieDetail(ctx, req.MovieID)
 		if err != nil {
 			return failed(err)
 		}
 		if movie == nil {
 			return response{"status": "request_failed"}
+		}
+		if req.Operation == "preview" {
+			return response{"status": "ok", "url": movie["preview_video_url"]}
 		}
 		magnets, err := client.MovieMagnets(ctx, req.MovieID)
 		if err != nil {

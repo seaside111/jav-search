@@ -489,6 +489,8 @@
   .mag-badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--border); flex-shrink: 0; }
   .mag-badge.hd { color: #33aa66; border-color: rgba(51,170,102,.4); }
   .mag-badge.sub { color: #e8a020; border-color: rgba(232,160,32,.4); }
+  .ltx-mark { color: #ffad55; font-weight: 600; }
+  .mag-badge.ltx-mark { border-color: rgba(255,173,85,.4); }
   /* 磁力每条的操作按钮组（与磁力信息同一行，靠右对齐） */
   .mag-actions { display: flex; gap: 6px; margin-left: auto; flex-shrink: 0; }
   .detail-samples { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 6px; }
@@ -522,6 +524,13 @@
   .detail-btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); border: none; color: #fff; }
   .detail-btn.primary:hover { opacity: .9; }
   .detail-no-cover { width: 100%; height: 200px; display: flex; align-items: center; justify-content: center; font-size: 56px; color: var(--text-dim); background: #08080e; border-radius: 14px 14px 0 0; }
+  .preview-dialog { width: min(760px, calc(100% - 32px)); max-height: 90vh; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: #14141f; color: var(--text-muted); }
+  .preview-dialog::backdrop { background: rgba(0,0,0,.8); }
+  .preview-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  .preview-header h2 { font-size: 16px; }
+  .preview-dialog video { display: block; width: 100%; max-height: 68vh; background: #000; border-radius: 6px; }
+  .preview-dialog [role="status"] { margin-top: 8px; font-size: 13px; }
+  .preview-dialog [hidden] { display: none; }
 
   /* ── PAGINATION ── */
   .pagination { margin-top: 28px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
@@ -636,7 +645,7 @@
     </select>
     <button class="btn" id="searchBtn" onclick="doSearch()">搜索</button>
   </div>
-  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.1</div>
+  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.2</div>
   <button class="btn-icon" onclick="openTasks()">任务</button>
   <button class="btn-icon" onclick="openSettings()">
     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -773,7 +782,7 @@
           <h3>JavDB App API</h3>
           <div class="setting-row">
             <label class="source-chk"><input type="checkbox" id="cfgJavdbAppEnabled"> 优先使用 App API</label>
-            <span class="setting-hint">登录后，首页、影片搜索和详情可优先使用 App API。查询失败时回退到网页。</span>
+            <span class="setting-hint">登录后，首页、影片搜索和详情优先使用 App API。FC2 启用时也会优先从 App API 取数，原有来源负责补足。</span>
           </div>
           <div class="setting-row">
             <label class="setting-label" for="cfgJavdbAppUsername">JavDB 用户名或邮箱</label>
@@ -783,13 +792,21 @@
             <label class="setting-label" for="cfgJavdbAppPassword">JavDB 密码</label>
             <input class="setting-input" id="cfgJavdbAppPassword" type="password" autocomplete="off">
           </div>
+          <div class="setting-row" id="javdbAppCaptchaRow" hidden style="display:none">
+            <label class="setting-label" for="cfgJavdbAppCaptcha">图形验证码</label>
+            <div class="sources-check">
+              <img id="javdbAppCaptchaImage" alt="JavDB 登录验证码">
+              <button class="btn" id="btnJavdbAppCaptcha" type="button" onclick="testJavdbApp(false, false, true)">换一张</button>
+            </div>
+            <input class="setting-input" id="cfgJavdbAppCaptcha" type="text" autocomplete="off" maxlength="16">
+          </div>
           <div class="setting-row">
             <div class="sources-check">
               <button class="btn" id="btnJavdbAppTest" type="button" onclick="testJavdbApp()">登录并测试</button>
               <button class="btn" id="btnJavdbAppProbe" type="button" onclick="testJavdbApp(false, true)">测试 App API 网络</button>
               <button class="btn" id="btnJavdbAppLogout" type="button" onclick="testJavdbApp(true)">清除登录</button>
             </div>
-            <span class="setting-hint">登录成功后会话保存在本机配置目录。留空账号和密码可复测已有会话。</span>
+            <span class="setting-hint">首次登录需填写图形验证码。会话保存到本机配置目录，留空账号和密码可复测已有会话。</span>
           </div>
           <div class="setting-hint" id="javdbAppTestResult" role="status"></div>
         </div>
@@ -1302,6 +1319,16 @@
   <img class="lightbox-img" id="lightboxImg" src="" alt="样品图">
 </div>
 
+<dialog class="preview-dialog" id="javdbPreviewDialog" aria-labelledby="javdbPreviewHeading">
+  <div class="preview-header">
+    <h2 id="javdbPreviewHeading">JavDB 预告片</h2>
+    <form method="dialog"><button class="detail-btn" aria-label="关闭预告片">关闭</button></form>
+  </div>
+  <video id="javdbPreviewVideo" controls playsinline preload="none" crossorigin="anonymous"></video>
+  <p id="javdbPreviewStatus" role="status"></p>
+  <a id="javdbPreviewFallback" class="ext-link" target="_blank" rel="noopener noreferrer" hidden>在 JavDB 查看</a>
+</dialog>
+
 <div id="toast"></div>
 
 <script>
@@ -1758,6 +1785,9 @@ function mergeDetail(base, d) {
     out[k] = v;
   }
   out.sources = base.sources || out.sources;
+  out.has_ltx_magnet = Boolean(base.has_ltx_magnet || d.has_ltx_magnet);
+  out.javdb_ltx_playable = Boolean(base.javdb_ltx_playable || d.javdb_ltx_playable);
+  out.magnets = includeLtxMagnets(out.magnets, base.magnets);
   out.detail_loaded = true;
   // 保持对象引用稳定：主详情与额外来源补抓可能并行返回，原地合并可避免
   // 较晚完成的一方把另一方刚写入的样品图或详情状态覆盖掉。
@@ -1939,6 +1969,8 @@ function cardBodyInner(m, idx) {
   ].filter(([,v]) => v).map(([label, value]) =>
     `<div class="meta-row"><span class="meta-label">${label}</span><span class="meta-value">${escHtml(value)}</span></div>`
   ).join('');
+  const ltxLabel = m.has_ltx_magnet ? 'LTX 磁链' : m.javdb_ltx_playable ? 'LTX 可播放' : '';
+  const ltxRow = ltxLabel ? `<div class="meta-row"><span class="ltx-mark">${ltxLabel}</span></div>` : '';
 
   const desc = m.description ? `<div class="description" id="desc-${idx}" onclick="openDetail(${idx})" title="点击查看完整简介">${escHtml(m.description)}</div>` : '';
 
@@ -1947,7 +1979,7 @@ function cardBodyInner(m, idx) {
   return `
     <div class="card-code">${escHtml(m.code || '')}</div>
     <div class="card-title" onclick="openDetail(${idx})" title="点击查看详情">${escHtml(m.title || '')}</div>
-    ${metaRows ? `<div class="card-meta">${metaRows}</div>` : ''}
+    ${metaRows || ltxRow ? `<div class="card-meta">${metaRows}${ltxRow}</div>` : ''}
     ${actors ? `<div class="actors-row">${actors}</div>` : ''}
     ${zoneBadge || tags || workType ? `<div class="tags-row">${zoneBadge}${workType}${tags}</div>` : ''}
     ${desc}`;
@@ -2385,12 +2417,13 @@ function detailSourceUrl(m, source) {
   return hit ? hit[1] : '';
 }
 
-// 详情扩展固定使用 JavBus；若 JavBus 仍无样品图，再用 JAV321 做最后兜底。
+// 详情扩展优先补充可用的 JavDB App 数据，再走既有图片和磁力来源。
 function detailExtraSources(m) {
   if (!m || !m.code) return [];
   const primary = normalizedSource(m.source);
   const state = m._extra_detail_state || {};
   const sources = [];
+  if (configuredJavdbAppEnabled && primary !== 'javdb' && !state.javdb && detailSourceUrl(m, 'javdb')) sources.push('javdb');
   // Even when another source already supplied samples, query JavBus once for
   // its submitted magnets. The main JavBus detail request already does this.
   if (primary !== 'javbus' && !state.javbus) sources.push('javbus');
@@ -2424,6 +2457,7 @@ function renderDetailExtra(m, idx) {
     const badges = [];
     if (g.hd) badges.push('<span class="mag-badge hd">高清</span>');
     if (g.subtitle) badges.push('<span class="mag-badge sub">字幕</span>');
+    if (g.is_ltx) badges.push('<span class="mag-badge ltx-mark">LTX</span>');
     // 每条磁力的操作按钮：推送下载(qB) / 迅雷 / 复制磁链（复用资源条目同款函数）
     const thunderUrl = buildThunderUrl(g.link);
     const qbBtn = `<button class="btn-qb" id="jdmag-qb-${di}-${j}" onclick="pushToQb('${escAttr(g.link)}', this, ${di})" title="推送到 qBittorrent 下载器">
@@ -2450,7 +2484,7 @@ function renderDetailExtra(m, idx) {
   // 还没补抓且当前没有样品图/磁力时，显示加载提示。
   if (detailExtraPending(m) && !samplesHtml && !magnetsHtml) {
     html += `<div><div class="detail-section-label">磁力链 / 样品图</div>
-      <div style="color:var(--text-dim);font-size:13px"><span class="drawer-spinner"></span> 正在从 JavBus 补充磁力 / 样品图…</div></div>`;
+      <div style="color:var(--text-dim);font-size:13px"><span class="drawer-spinner"></span> 正在补充磁力 / 样品图…</div></div>`;
   }
   return html;
 }
@@ -2459,15 +2493,30 @@ function mergeExtraDetail(m, d, source, resolvedUrl) {
   if (!m || !d) return;
   // 补充来源不覆盖主来源的标题/封面，只填主来源欠缺的详情字段。
   const scalarFields = ['description', 'release_date', 'duration', 'director', 'studio',
-    'label', 'series', 'score', 'score_count', 'javdb_zone', 'javdb_updated_at'];
+    'label', 'series', 'score', 'score_count', 'javdb_zone', 'javdb_updated_at', 'javdb_preview_id',
+    'javdb_ltx_playable', 'has_ltx_magnet'];
   scalarFields.forEach(key => { if (!m[key] && d[key]) m[key] = d[key]; });
   ['actors', 'tags', 'samples', 'magnets'].forEach(key => {
     if ((!m[key] || !m[key].length) && d[key] && d[key].length) m[key] = d[key];
   });
+  m.magnets = includeLtxMagnets(m.magnets, d.magnets);
   if (resolvedUrl) {
     m.source_urls = Object.assign({}, m.source_urls || {});
     m.source_urls[source] = resolvedUrl;
   }
+}
+
+function includeLtxMagnets(existing, incoming) {
+  const additions = (incoming || []).filter(magnet => magnet.is_ltx);
+  if (!additions.length) return existing;
+  const key = magnet => (magnet.link?.match(/btih:([a-z0-9]+)/i)?.[1] || magnet.link || '').toLowerCase();
+  const magnets = new Map((existing || []).map(magnet => [key(magnet), magnet]));
+  for (const magnet of additions) {
+    const id = key(magnet);
+    const original = magnets.get(id);
+    magnets.set(id, original ? { ...original, is_ltx: true } : magnet);
+  }
+  return [...magnets.values()];
 }
 
 // 按需补抓合并卡的额外详情。超时/错误不写终态，下次点开仍可重试。
@@ -2557,6 +2606,7 @@ function buildDetailContent(m, idx) {
       ${metaItems ? `<div><div class="detail-section-label">基本信息</div><div class="detail-meta-grid">${metaItems}</div></div>` : ''}
       ${actorsHtml ? `<div><div class="detail-section-label">演员</div><div class="detail-actors">${actorsHtml}</div></div>` : ''}
       ${tagsHtml ? `<div><div class="detail-section-label">类型标签</div><div class="detail-tags">${tagsHtml}</div></div>` : ''}
+      ${configuredJavdbAppEnabled && m.javdb_preview_id ? `<div><button class="detail-btn" type="button" onclick="openJavdbPreview(${idx})">播放预告片</button></div>` : ''}
       <div id="detail-extra">${renderDetailExtra(m, idx)}</div>
       ${descHtml}
       <div class="detail-actions">
@@ -2631,8 +2681,85 @@ async function openDetail(idx) {
 }
 
 function closeDetail() {
+  if (javdbPreviewDialog.open) javdbPreviewDialog.close();
   document.getElementById('detailOverlay').classList.remove('open');
 }
+
+const javdbPreviewDialog = document.getElementById('javdbPreviewDialog');
+const javdbPreviewVideo = document.getElementById('javdbPreviewVideo');
+let javdbHlsLibrary;
+let javdbHlsPlayer;
+let javdbPreviewRequest;
+
+function loadJavdbHlsPlayer() {
+  if (!javdbHlsLibrary) {
+    javdbHlsLibrary = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = `${API}/assets/hls-light-1.7.5.min.js`;
+      script.onload = () => resolve(window.Hls);
+      script.onerror = () => { script.remove(); reject(new Error('HLS.js')); };
+      document.head.appendChild(script);
+    }).catch(error => { javdbHlsLibrary = null; throw error; });
+  }
+  return javdbHlsLibrary;
+}
+
+async function openJavdbPreview(idx) {
+  const id = currentResults[idx]?.javdb_preview_id;
+  if (!id || javdbPreviewDialog.open) return;
+  const status = document.getElementById('javdbPreviewStatus');
+  const fallback = document.getElementById('javdbPreviewFallback');
+  fallback.href = `https://javdb.com/v/${encodeURIComponent(id)}`;
+  fallback.hidden = true;
+  status.textContent = '正在加载预告片…';
+  javdbPreviewDialog.showModal();
+  const request = new AbortController();
+  javdbPreviewRequest = request;
+  const showError = () => {
+    if (request.signal.aborted) return;
+    status.textContent = '当前网络或浏览器无法播放这段预告片。';
+    fallback.hidden = false;
+  };
+  javdbPreviewVideo.onloadeddata = () => { status.textContent = ''; };
+  javdbPreviewVideo.onerror = showError;
+  try {
+    const response = await fetch(`${API}/api/javdb/app/preview/${encodeURIComponent(id)}`, {
+      cache: 'no-store', signal: request.signal,
+    });
+    if (!response.ok) throw new Error('preview unavailable');
+    const { url } = await response.json();
+    if (request.signal.aborted) return;
+    if (javdbPreviewVideo.canPlayType('application/vnd.apple.mpegurl')) {
+      javdbPreviewVideo.src = url;
+      javdbPreviewVideo.play().catch(() => { if (!request.signal.aborted) status.textContent = '点击播放器中的播放按钮。'; });
+      return;
+    }
+    const Hls = await loadJavdbHlsPlayer();
+    if (request.signal.aborted) return;
+    if (!Hls?.isSupported()) throw new Error('HLS unsupported');
+    const player = new Hls({ maxBufferLength: 12 });
+    javdbHlsPlayer = player;
+    player.on(Hls.Events.ERROR, (_event, data) => { if (data.fatal) showError(); });
+    player.on(Hls.Events.MANIFEST_PARSED, () => {
+      javdbPreviewVideo.play().catch(() => { if (!request.signal.aborted) status.textContent = '点击播放器中的播放按钮。'; });
+    });
+    player.attachMedia(javdbPreviewVideo);
+    player.loadSource(url);
+  } catch {
+    showError();
+  }
+}
+
+javdbPreviewDialog.addEventListener('close', () => {
+  javdbPreviewRequest?.abort();
+  javdbPreviewRequest = null;
+  javdbHlsPlayer?.destroy();
+  javdbHlsPlayer = null;
+  javdbPreviewVideo.onerror = null;
+  javdbPreviewVideo.onloadeddata = null;
+  javdbPreviewVideo.removeAttribute('src');
+  javdbPreviewVideo.load();
+});
 
 // 样品图灯箱：点击放大；点遮罩/图片/✕/按 Esc 关闭后继续浏览详情
 function openLightbox(url) {
@@ -3279,13 +3406,24 @@ async function testJavdb() {
   }
 }
 
-async function testJavdbApp(clear = false, probe = false) {
+let javdbAppChallenge = '';
+
+function resetJavdbAppChallenge() {
+  javdbAppChallenge = '';
+  document.getElementById('cfgJavdbAppCaptcha').value = '';
+  document.getElementById('javdbAppCaptchaImage').removeAttribute('src');
+  document.getElementById('javdbAppCaptchaRow').style.display = 'none';
+}
+
+async function testJavdbApp(clear = false, probe = false, refresh = false) {
   const button = document.getElementById('btnJavdbAppTest');
   const logout = document.getElementById('btnJavdbAppLogout');
   const network = document.getElementById('btnJavdbAppProbe');
+  const refreshButton = document.getElementById('btnJavdbAppCaptcha');
   const result = document.getElementById('javdbAppTestResult');
   const usernameField = document.getElementById('cfgJavdbAppUsername');
   const passwordField = document.getElementById('cfgJavdbAppPassword');
+  const captchaField = document.getElementById('cfgJavdbAppCaptcha');
   const username = usernameField.value.trim();
   const password = passwordField.value;
   const login = !clear && !probe && Boolean(username || password);
@@ -3293,26 +3431,49 @@ async function testJavdbApp(clear = false, probe = false) {
     result.textContent = '请填写 JavDB 账号和密码。';
     return;
   }
-  const action = clear ? 'session' : probe ? 'probe' : login ? 'login' : 'test';
-  const options = { method: clear ? 'DELETE' : login ? 'POST' : 'GET', cache: 'no-store' };
-  if (login) {
-    options.headers = { 'Content-Type': 'application/json' };
-    options.body = JSON.stringify({ username, password });
+  if (login && javdbAppChallenge && !refresh && !captchaField.value.trim()) {
+    result.textContent = '请输入图形验证码。';
+    captchaField.focus();
+    return;
   }
-  if (login || clear) passwordField.value = '';
+  const getCaptcha = refresh || (login && !javdbAppChallenge);
+  const action = clear ? 'session' : probe ? 'probe' : getCaptcha ? 'captcha' : login ? 'login' : 'test';
+  const options = { method: clear ? 'DELETE' : login || getCaptcha ? 'POST' : 'GET', cache: 'no-store' };
+  if (action === 'login') {
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify({ username, password, challenge_id: javdbAppChallenge, captcha: captchaField.value.trim() });
+  }
+  if (action === 'login' || clear) resetJavdbAppChallenge();
+  if (clear) passwordField.value = '';
   button.disabled = true;
   logout.disabled = true;
   network.disabled = true;
-  result.textContent = clear ? '正在清除登录…' : probe ? '正在检查 App API 线路…' : '正在验证登录并查询有码和无码列表…';
+  refreshButton.disabled = true;
+  result.textContent = clear ? '正在清除登录…' : probe ? '正在检查 App API 线路…' : getCaptcha ? '正在获取图形验证码…' : '正在验证登录并查询三类最新列表…';
   try {
     const response = await fetch(`${API}/api/javdb/app/${action}`, options);
     if (!response.ok) throw new Error();
     const data = await safeJson(response);
+    if (data.status === 'captcha_ready') {
+      javdbAppChallenge = data.challenge_id;
+      document.getElementById('javdbAppCaptchaImage').src = `data:image/gif;base64,${data.image}`;
+      document.getElementById('javdbAppCaptchaRow').hidden = false;
+      document.getElementById('javdbAppCaptchaRow').style.display = '';
+      captchaField.value = '';
+      captchaField.focus();
+      result.textContent = '请输入图片中的验证码，再点击「登录并测试」。';
+      return;
+    }
     const messages = {
       credentials_required: '请填写有效的 JavDB 账号和密码。',
       login_required: clear ? '已清除登录会话。' : '请填写 JavDB 账号和密码后登录。',
       login_failed: '登录失败。请核对 JavDB 账号和密码，并检查网络。',
       login_rejected: 'JavDB 已收到请求并拒绝登录。请核对用户名或注册邮箱、密码及账号验证状态。',
+      upgrade_required: 'JavDB 要求更新 App 登录接口。请更新项目后再试。',
+      captcha_unavailable: '未能获取 JavDB 图形验证码，请稍后重试。',
+      captcha_required: '请获取并输入图形验证码。',
+      captcha_expired: '图形验证码已过期，请重新获取。',
+      captcha_invalid: 'JavDB 拒绝了验证码，请重新获取并输入。',
       login_http_error: `登录接口返回 HTTP ${data.http_status || '错误'}。请检查网络出口或代理。`,
       login_transport_error: '已找到 App API 线路，但未收到有效的登录响应。请检查网络出口或代理。',
       login_timeout: '已找到 App API 线路，但登录请求超时。',
@@ -3324,7 +3485,7 @@ async function testJavdbApp(clear = false, probe = false) {
       session_save_failed: clear ? '清除会话失败。请检查配置目录权限。' : '无法保存会话。请检查配置目录权限。',
     };
     if (data.logged_in && data.zones) {
-      const report = [['censored', '有码'], ['uncensored', '无码']].map(([zone, label]) => {
+      const report = [['censored', '有码'], ['uncensored', '无码'], ['fc2', 'FC2']].map(([zone, label]) => {
         const test = data.zones[zone];
         return test?.status === 'ok' ? `${label} ${test.count} 条（${test.elapsed_ms} 毫秒）` : `${label}查询失败`;
       });
@@ -3334,6 +3495,7 @@ async function testJavdbApp(clear = false, probe = false) {
     }
     if ((login && data.logged_in) || (clear && data.status === 'login_required')) {
       usernameField.value = '';
+      passwordField.value = '';
       try { sessionStorage.removeItem(_LATEST_CACHE_KEY); } catch {}
       if (isHomeLatest && configuredJavdbAppEnabled) loadLatest();
     }
@@ -3343,6 +3505,7 @@ async function testJavdbApp(clear = false, probe = false) {
     button.disabled = false;
     logout.disabled = false;
     network.disabled = false;
+    refreshButton.disabled = false;
   }
 }
 
@@ -3540,14 +3703,15 @@ async function saveSettings(refreshMonitor = true) {
       const latestSourcesChanged = JSON.stringify(configuredLatestSources) !== JSON.stringify(payload.latest_sources);
       const latestJavdbSettingsChanged = payload.latest_sources.includes('javdb') &&
         (configuredLatestJavdbLimit !== payload.latest_limits.javdb ||
-         configuredJavdbAppEnabled !== payload.javdb_app_enabled ||
          configuredLatestJavdbMixed !== payload.javdb_latest_mixed);
+      const latestAppPreferenceChanged = payload.latest_sources.some(source => source === 'javdb' || source === 'fc2') &&
+        configuredJavdbAppEnabled !== payload.javdb_app_enabled;
       configuredSources = payload.sources;
       configuredLatestSources = payload.latest_sources;
       configuredLatestJavdbLimit = payload.latest_limits.javdb;
       configuredJavdbAppEnabled = payload.javdb_app_enabled;
       configuredLatestJavdbMixed = payload.javdb_latest_mixed;
-      if ((latestSourcesChanged || latestJavdbSettingsChanged) && isHomeLatest && payload.show_latest) loadLatest();
+      if ((latestSourcesChanged || latestJavdbSettingsChanged || latestAppPreferenceChanged) && isHomeLatest && payload.show_latest) loadLatest();
       msg.style.color = 'var(--green)';
       msg.textContent = '✓ 设置已保存';
       setTimeout(() => { msg.textContent = ''; }, 3000);
@@ -3603,6 +3767,7 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
+    if (javdbPreviewDialog.open) { e.preventDefault(); javdbPreviewDialog.close(); return; }
     // 灯箱开着时，Esc 只关灯箱、保留详情弹窗，方便继续浏览
     if (lightboxOpen()) { closeLightbox(); return; }
     hideSearchHistory();
@@ -3614,12 +3779,17 @@ document.addEventListener('keydown', e => {
 // 首页最新片源（未搜索时展示）
 // ══════════════════════════════════════════
 // 把一批最新片源按番号去重合并进 currentResults（只新增/补字段，不重排，保证索引稳定）
+function latestItemKey(item) {
+  const code = (item.code || '').toUpperCase().replace(/\s+/g, '-');
+  const fc2 = code.match(/^FC2-?(?:PPV-?)?(\d{5,7})$/);
+  return fc2 ? `FC2-PPV-${fc2[1]}` : code || `url:${item.url || ''}`;
+}
+
 function mergeLatestBatch(items) {
   if (!items || !items.length) return 0;
   let added = 0;
   for (const it of items) {
-    const code = (it.code || '').toUpperCase().replace(/\s+/g, '-');
-    const key = code || ('url:' + (it.url || ''));
+    const key = latestItemKey(it);
     if (!key) continue;
     const ex = latestCodeIndex[key];
     if (ex === undefined) {
@@ -3655,7 +3825,8 @@ function mergeLatestBatch(items) {
       }
       // 补充缺失字段（不覆盖已有）
       for (const k of ['cover', 'title', 'release_date', 'duration', 'director',
-                        'studio', 'label', 'series', 'score', 'score_count', 'javdb_zone', 'javdb_updated_at']) {
+                        'studio', 'label', 'series', 'score', 'score_count', 'javdb_zone', 'javdb_updated_at',
+                        'javdb_preview_id', 'javdb_ltx_playable', 'has_ltx_magnet']) {
         if (!cur[k] && it[k]) cur[k] = it[k];
       }
       for (const k of ['actors', 'tags', 'samples', 'magnets']) {
@@ -3668,7 +3839,7 @@ function mergeLatestBatch(items) {
 
 // 首页最新结果缓存到 sessionStorage，避免返回首页时重新抓取。
 // sessionStorage 在同一标签页内（含整页跳转）保留，关闭标签才清，软 TTL 20 分钟。
-const _LATEST_CACHE_KEY = 'jav_latest_cache_v3';
+const _LATEST_CACHE_KEY = 'jav_latest_cache_v4';
 const _LATEST_CACHE_TTL = 20 * 60 * 1000;
 function saveLatestCache() {
   if (!isHomeLatest) return;
@@ -3688,9 +3859,10 @@ function tryRestoreLatest() {
     const c = JSON.parse(raw);
     if (!c || !c.results || !c.results.length) return false;
     if (JSON.stringify(c.sources) !== JSON.stringify(configuredLatestSources)) return false;
+    if (configuredLatestSources.some(source => source === 'javdb' || source === 'fc2') &&
+        (c.javdbAppEnabled ?? false) !== configuredJavdbAppEnabled) return false;
     if (configuredLatestSources.includes('javdb') &&
         ((c.javdbLimit ?? 40) !== configuredLatestJavdbLimit ||
-         (c.javdbAppEnabled ?? false) !== configuredJavdbAppEnabled ||
          (c.javdbMixed ?? false) !== configuredLatestJavdbMixed)) return false;
     if (Date.now() - (c.ts || 0) > _LATEST_CACHE_TTL) return false;
     // 恢复状态
@@ -3699,8 +3871,7 @@ function tryRestoreLatest() {
     currentResults = c.results;
     latestCodeIndex = {};
     currentResults.forEach((it, i) => {
-      const code = (it.code || '').toUpperCase().replace(/\s+/g, '-');
-      const key = code || ('url:' + (it.url || ''));
+      const key = latestItemKey(it);
       if (key && latestCodeIndex[key] === undefined) latestCodeIndex[key] = i;
     });
     viewIndices = [];
@@ -3836,7 +4007,7 @@ async function checkVersion() {
   try {
     const resp = await fetch(`${API}/api/version`, { cache: 'no-store' });
     const d = await safeJson(resp);
-      chip.textContent = 'v' + (d.current || '1.4.7.1');
+      chip.textContent = 'v' + (d.current || '1.4.7.2');
     if (d.update_available && d.latest) {
       chip.classList.add('has-update', 'clickable');
       chip.title = `发现新版本 ${d.latest}（当前 v${d.current}）— 点击查看`;

@@ -17,6 +17,7 @@ from typing import Optional
 import httpx
 from bs4 import BeautifulSoup
 
+from . import javdb
 from . import _missav
 from . import _sukebei
 from ._fsgate import (flaresolverr_request as _fs_request, discover_auto as _fs_discover,
@@ -583,6 +584,13 @@ async def search_list(query: str, mode: str, proxy: Optional[str] = None,
         or re.search(r"fc2", q, re.I)
         or re.fullmatch(r"\d{5,7}", q)
     )
+    if javdb.app_enabled():
+        app_query = f"FC2-{num}" if looks_like_code else q
+        rows = await javdb.search_app_fc2(app_query, max(20, max_results) if looks_like_code else max_results)
+        if looks_like_code:
+            rows = [row for row in rows if row["code"] == _display_code(num)]
+        if rows:
+            return rows[:max_results]
     if looks_like_code:
         detail = await fetch_detail(f"{FC2_BASE}/articles/{num}", proxy)
         if detail:
@@ -675,7 +683,7 @@ async def _fetch_fc2ppvdb_latest(proxy: Optional[str], pool: int) -> list[dict]:
 
 
 async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list[dict]:
-    """FC2 首页最新片源（V1.4.4 改为 sukebei 优先）。
+    """FC2 首页优先使用已登录的 JavDB App API，现有来源补足缺口。
 
     数据源短板：fc2ppvdb 的新着列表封顶在某个号（实测只到 4894253）、够不到市面最新。
     sukebei 种子站按 id 倒序＝最新、**直连不过盾、最快**，能拿到 fc2ppvdb 够不到的新号。
@@ -689,6 +697,9 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list
     # 不会被迫回退慢的 fc2ppvdb（过盾易超时→首页空）。设置里数值再大也按 100 处理，
     # 防止用户改大导致抓取不正常。
     max_results = max(1, min(int(max_results or 40), FC2_LATEST_MAX))
+    app_items = await javdb.fetch_app_latest("fc2", max_results) if javdb.app_enabled() else []
+    if len(app_items) >= max_results:
+        return _sort_by_number_desc(app_items)[:max_results]
     # sukebei 已按 id 倒序（最新在前），取 max_results 个即可（多页累积）；
     # 不再放大 pool，保证小数量(如默认 60)仍是单页、最快。
     pool = max_results
@@ -711,11 +722,14 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list
         items = _merge_latest(rich, sukebei_items)
 
     # 编号降序后截取最新 max_results：让真正最新的番号排在最前（详见 _sort_by_number_desc）
-    items = _sort_by_number_desc(items)[:max_results]
+    if app_items:
+        app_codes = {item["code"] for item in app_items}
+        items = [item for item in items if item.get("code") not in app_codes]
+    items = _sort_by_number_desc(items)[:max_results - len(app_items)]
     items = await _enrich_list_missav(items, proxy)   # 缺标题的卡内联补全（sukebei 卡有标题→跳过，快）
     _apply_cached_missav(items)                        # 已预热的卡升级成干净标题/封面（零网络）
     _schedule_prewarm(items, proxy)                    # 后台慢慢抓 MissAV(含样品图)入缓存
-    return items
+    return _sort_by_number_desc(_merge_latest(app_items, items))
 
 
 # ──────────────────────────────────────────────

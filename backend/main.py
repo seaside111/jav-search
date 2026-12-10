@@ -39,14 +39,14 @@ import library
 import actor_scraper
 import auth
 import logging
-from javdb_app import check_app_api, clear_session, load_session, login_and_test, probe_app_api
+from javdb_app import check_app_api, clear_session, fetch_preview, load_session, login_and_test, probe_app_api, request_login_challenge
 
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.1"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.1"
+    _IMAGE_VERSION = "1.4.7.2"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.2"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -850,14 +850,27 @@ def api_javdb_app_probe():
     return JSONResponse(probe_app_api(), headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/javdb/app/preview/{movie_id}")
+def api_javdb_app_preview(movie_id: str):
+    url = fetch_preview(movie_id) if javdb_scraper.app_enabled() else ""
+    return JSONResponse({"url": url}, status_code=200 if url else 404, headers={"Cache-Control": "no-store"})
+
+
 class JavdbAppLoginRequest(BaseModel):
     username: str
     password: SecretStr
+    challenge_id: str = ""
+    captcha: SecretStr = SecretStr("")
+
+
+@app.post("/api/javdb/app/captcha")
+def api_javdb_app_captcha():
+    return JSONResponse(request_login_challenge(), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/javdb/app/login")
 def api_javdb_app_login(req: JavdbAppLoginRequest):
-    result = login_and_test(req.username, req.password.get_secret_value())
+    result = login_and_test(req.username, req.password.get_secret_value(), req.challenge_id, req.captcha.get_secret_value())
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
@@ -1157,6 +1170,12 @@ async def api_downloader_status():
 FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
 
 if FRONTEND_DIR.exists():
+    @app.get("/assets/hls-light-1.7.5.min.js", include_in_schema=False)
+    async def serve_hls_player():
+        return FileResponse(FRONTEND_DIR / "vendor" / "hls-light-1.7.5.min.js",
+                            media_type="application/javascript",
+                            headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
     @app.get("/", response_class=HTMLResponse)
     async def serve_index():
         index = FRONTEND_DIR / "index.html"

@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
-from time import perf_counter
+from threading import Lock
+from time import monotonic, perf_counter
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -16,6 +18,18 @@ import config_manager
 
 LATEST_APP_TIMEOUT = 5.0
 ZONES = ("censored", "uncensored")
+TEST_ZONES = (*ZONES, "fc2")
+
+
+@dataclass(frozen=True)
+class LoginChallenge:
+    key: str = field(repr=False)
+    device_id: str
+    expires_at: float
+
+
+_challenges: dict[str, LoginChallenge] = {}
+_challenges_lock = Lock()
 
 
 @dataclass(frozen=True)
@@ -118,11 +132,20 @@ def _browse_recent(session: Session, page: int, limit: int, timeout: float = 6,
     return _request("browse", session, zone=zone, page=page, limit=limit, timeout=timeout)
 
 
+def fc2_number(code: str) -> str:
+    if not isinstance(code, str):
+        return ""
+    match = re.fullmatch(r"FC2[\s-]*(?:PPV[\s-]*)?([0-9]{5,7})", code.strip(), re.IGNORECASE)
+    return match.group(1) if match else ""
+
+
 def movie_zone(movie: dict) -> str:
-    value = movie.get("movie_type")
+    value = movie.get("movie_type", movie.get("type"))
     zone = {"0": "censored", "1": "uncensored", "2": "western", "3": "fc2"}.get(str(value))
     if zone:
         return zone
+    if fc2_number(movie.get("number", "")):
+        return "fc2"
     if isinstance(movie.get("uncensored"), bool):
         return "uncensored" if movie["uncensored"] else "censored"
     return ""
@@ -137,7 +160,7 @@ def _collect_movies(fetch_page, max_results: int, deadline: float) -> list[dict]
             break
         rows = fetch_page(page, page_limit, remaining).get("movies")
         if not isinstance(rows, list):
-            return []
+            break
         count = len(movies)
         for row in rows:
             if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
@@ -159,7 +182,7 @@ def fetch_latest(max_results: int, *, zone: str = "censored") -> list[dict]:
     )
 
 
-def fetch_search(query: str, max_results: int) -> list[dict]:
+def fetch_search(query: str, max_results: int, *, zone: str = "all") -> list[dict]:
     session = load_session()
     if not session or not query or max_results <= 0:
         return []
@@ -168,10 +191,9 @@ def fetch_search(query: str, max_results: int) -> list[dict]:
     def search(zone, page, limit, remaining):
         return _request("search", session, query=query, zone=zone, page=page, limit=limit, timeout=remaining)
 
-    movies = _collect_movies(
-        lambda page, limit, remaining: search("all", page, limit, remaining),
-        max_results, deadline - 1.5,
-    )
+    if zone != "all":
+        return _collect_movies(lambda page, limit, remaining: search(zone, page, limit, remaining), max_results, deadline)
+    movies = _collect_movies(lambda page, limit, remaining: search("all", page, limit, remaining), max_results, deadline - 1.5)
     unknown = {movie["id"]: movie for movie in movies if not movie_zone(movie)}
     zone_ids = {}
     for zone in ZONES:
@@ -197,6 +219,24 @@ def fetch_detail(session: Session, movie_id: str) -> dict:
     return movie if isinstance(movie, dict) else {}
 
 
+def fetch_preview(movie_id: str) -> str:
+    session = load_session()
+    if not session or not re.fullmatch(r"[a-zA-Z0-9]{1,32}", movie_id):
+        return ""
+    result = _request("preview", session, movie_id=movie_id, timeout=LATEST_APP_TIMEOUT)
+    url = result.get("url")
+    if not isinstance(url, str):
+        return ""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    if (parts.scheme == "https" and parts.netloc == "javdb.com"
+            and re.fullmatch(r"/api/v1/movies/ttm3u8/preview/[0-9]+/[0-9]+/[0-9]+p\.m3u8", parts.path)):
+        return url
+    return ""
+
+
 def _test_lists(session: Session) -> dict:
     def check(zone: str) -> dict:
         start = perf_counter()
@@ -206,33 +246,67 @@ def _test_lists(session: Session) -> dict:
             return {"status": "request_failed"}
         return {"status": "ok", "count": len(movies), "elapsed_ms": round((perf_counter() - start) * 1000)}
 
-    with ThreadPoolExecutor(max_workers=len(ZONES)) as workers:
-        zones = dict(zip(ZONES, workers.map(check, ZONES)))
+    with ThreadPoolExecutor(max_workers=len(TEST_ZONES)) as workers:
+        zones = dict(zip(TEST_ZONES, workers.map(check, TEST_ZONES)))
     status = "ready" if any(zone["status"] == "ok" for zone in zones.values()) else "list_unavailable"
     return {"status": status, "logged_in": True, "zones": zones}
 
 
-def login_and_test(username: str, password: str) -> dict:
+def request_login_challenge() -> dict:
+    result = _request("captcha", timeout=10)
+    if result.get("status") != "ok":
+        return _auth_failure(result, "captcha_unavailable")
+
+    key, image, lifetime = result.get("captcha_key"), result.get("image"), result.get("expires_in")
+    if not isinstance(key, str) or not key or not isinstance(image, str) or not image or type(lifetime) is not int or lifetime <= 0:
+        return {"status": "captcha_unavailable", "logged_in": False}
+
+    previous = load_session()
+    challenge_id = uuid4().hex
+    now = monotonic()
+    lifetime = min(lifetime, 300)
+    challenge = LoginChallenge(key, previous.device_id if previous else str(uuid4()), now + lifetime)
+    with _challenges_lock:
+        for expired_id in [key for key, value in _challenges.items() if value.expires_at <= now]:
+            _challenges.pop(expired_id)
+        if len(_challenges) >= 32:
+            _challenges.pop(next(iter(_challenges)))
+        _challenges[challenge_id] = challenge
+
+    return {"status": "captcha_ready", "challenge_id": challenge_id, "image": image, "expires_in": lifetime}
+
+
+def _auth_failure(result: dict, fallback: str) -> dict:
+    status = result.get("status")
+    known_failures = {
+        "client_unavailable", "route_unavailable", "login_rejected", "login_http_error",
+        "login_transport_error", "login_timeout", "request_timeout", "upgrade_required", "captcha_invalid",
+    }
+    output = {"status": status if status in known_failures else fallback, "logged_in": False}
+    if status == "login_http_error" and isinstance(result.get("http_status"), int):
+        output["http_status"] = result["http_status"]
+    return output
+
+
+def login_and_test(username: str, password: str, challenge_id: str = "", captcha: str = "") -> dict:
     username = username.strip()
     if not username or not password or len(username) > 254 or len(password) > 1024:
         return {"status": "credentials_required", "logged_in": False}
-    previous = load_session()
-    device_id = previous.device_id if previous else str(uuid4())
+    captcha = captcha.strip()
+    if len(challenge_id) != 32 or not captcha or len(captcha) > 16:
+        return {"status": "captcha_required", "logged_in": False}
+    with _challenges_lock:
+        challenge = _challenges.pop(challenge_id, None)
+    if challenge is None or challenge.expires_at <= monotonic():
+        return {"status": "captcha_expired", "logged_in": False}
+
     result = _request(
         "login", timeout=14, username=username, password=password,
-        device_id=device_id, host=previous.host if previous else "",
+        device_id=challenge.device_id, captcha=captcha, captcha_key=challenge.key,
     )
-    status = result.get("status")
-    if status != "ok":
-        known_failures = {
-            "client_unavailable", "route_unavailable", "login_rejected", "login_http_error",
-            "login_transport_error", "login_timeout", "request_timeout",
-        }
-        output = {"status": status if status in known_failures else "login_failed", "logged_in": False}
-        if status == "login_http_error" and isinstance(result.get("http_status"), int):
-            output["http_status"] = result["http_status"]
-        return output
-    session = _valid_session(result.get("host"), device_id, result.get("token"), username)
+    if result.get("status") != "ok":
+        return _auth_failure(result, "login_failed")
+    session = _valid_session(result.get("host"), challenge.device_id, result.get("token"), username)
     if not session:
         return {"status": "login_failed", "logged_in": False}
     try:

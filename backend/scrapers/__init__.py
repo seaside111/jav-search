@@ -12,7 +12,7 @@ import asyncio
 import re
 from typing import Optional
 
-from javdb_app import LATEST_APP_TIMEOUT, load_session
+from javdb_app import LATEST_APP_TIMEOUT, fc2_number, load_session
 from . import javbus, javdb, avsox, avmoo, fc2, dmm, jav321
 from . import _detailcache
 
@@ -55,7 +55,9 @@ def _cover_candidate(item: dict) -> dict | None:
 
 
 def _normalize_code(code: str) -> str:
-    """Canonical comparison key retaining every letter and digit."""
+    """Canonical comparison key that accepts FC2 and FC2-PPV spelling variants."""
+    if num := fc2_number(code):
+        return f"FC2PPV{num}"
     return re.sub(r"[^A-Z0-9]", "", (code or "").upper())
 
 
@@ -87,7 +89,7 @@ def _merge_lists(lists_by_source: list[tuple[str, list[dict]]]) -> list[dict]:
                 continue
             if key not in merged:
                 merged[key] = dict(item)
-                merged[key]["sources"] = [item.get("source", "")]
+                merged[key]["sources"] = list(item.get("sources") or [item.get("source", "")])
                 candidate = _cover_candidate(item)
                 merged[key]["cover_candidates"] = [candidate] if candidate else []
                 # 记录各来源各自的详情页 URL（供合并卡按需补抓非主来源的样品图/磁力）
@@ -100,19 +102,21 @@ def _merge_lists(lists_by_source: list[tuple[str, list[dict]]]) -> list[dict]:
                               for c in ex.setdefault("cover_candidates", [])}
                 if candidate and (candidate.get("url") or candidate.get("thumb")) not in known_urls:
                     ex["cover_candidates"].append(candidate)
-                if item.get("source") and item["source"] not in ex.get("sources", []):
-                    ex.setdefault("sources", []).append(item["source"])
+                for source in item.get("sources") or [item.get("source", "")]:
+                    if source and source not in ex["sources"]:
+                        ex["sources"].append(source)
                 if item.get("source"):
                     ex.setdefault("source_urls", {})[item["source"]] = item.get("url", "")
                 # 补充缺失的标量字段（含 1.4.2 新增的评分人数）
                 for f in ("cover", "title", "release_date", "score", "score_count",
-                           "javdb_zone", "javdb_updated_at",
+                           "javdb_zone", "javdb_updated_at", "javdb_preview_id",
                           "duration", "director", "studio", "label", "series"):
                     if not ex.get(f) and item.get(f):
                         ex[f] = item[f]
                 # 列表级磁力角标：任一来源有磁力即标记（JavDB 才提供）
-                if item.get("has_magnet"):
-                    ex["has_magnet"] = True
+                for flag in ("has_magnet", "javdb_ltx_playable", "has_ltx_magnet"):
+                    if item.get(flag):
+                        ex[flag] = True
                 # 补充缺失的列表型字段（演员/标签/样品图/磁力）
                 for f in ("actors", "tags", "samples", "magnets"):
                     if not ex.get(f) and item.get(f):
@@ -161,7 +165,7 @@ async def search(
         if not mod:
             continue
         timeout = _PER_SOURCE_TIMEOUT
-        if src == "javdb" and javdb.app_enabled():
+        if src in ("javdb", "fc2") and javdb.app_enabled():
             timeout += LATEST_APP_TIMEOUT
         tasks.append(_run_source(src, mod.search_list(query, mode, proxy, max_results), timeout))
         labels.append(src)
@@ -201,7 +205,7 @@ async def search_source_status(query: str, mode: str, source: str,
         return [], "invalid"
     timeout = (_PER_SOURCE_TIMEOUT_DETAIL
                if source in _FLARESOLVERR_SOURCES else _PER_SOURCE_TIMEOUT)
-    if source == "javdb" and javdb.app_enabled():
+    if source in ("javdb", "fc2") and javdb.app_enabled():
         timeout += LATEST_APP_TIMEOUT
     lookup_limit = (max(max_results, _CODE_LOOKUP_FIRST)
                     if mode == SEARCH_MODE_CODE else max_results)
@@ -311,7 +315,7 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
             app_detail = None
             session = load_session()
             if session:
-                app_cache_key = f"javdb-app:{session.cache_key}:{url}"
+                app_cache_key = f"javdb-app:v2:{session.cache_key}:{url}"
                 app_detail = _detailcache.get(app_cache_key)
                 if not identity_ok(app_detail):
                     async with sem:
@@ -324,6 +328,8 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
                     app_detail = {**web_detail, **{key: value for key, value in app_detail.items()
                                                   if value or not web_detail.get(key)}}
                 return result(app_detail, "ok")
+        if source == "javdb" and (num := fc2_number(item.get("code", ""))):
+            source, mod, url = "fc2", fc2, f"{fc2.FC2_BASE}/articles/{num}"
         # 缓存命中即直接返回——前台预抓/点开详情/刮削回源共用这份缓存，
         # 「后台已抓过的内容刮削直接拿，没抓过才真去抓」。
         cached = _detailcache.get(url)
@@ -391,7 +397,7 @@ async def get_latest(
             continue
         lim = int(limits.get(src, per_source))
         timeout = _PER_SOURCE_TIMEOUT_LATEST
-        if src == "javdb" and javdb.app_enabled():
+        if src in ("javdb", "fc2") and javdb.app_enabled():
             timeout += LATEST_APP_TIMEOUT
         tasks.append(_run_source(src, mod.get_latest(proxy, lim), timeout))
         labels.append(src)

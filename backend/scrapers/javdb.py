@@ -32,6 +32,10 @@ from ._fsgate import (flaresolverr_request as _fs_request, fs_candidates as _fs_
 JAVDB_BASE = "https://javdb.com"
 SOURCE = "JavDB"
 _MIXED_ZONE_TIMEOUT = 35.0  # Each zone must finish before the combined source timeout.
+_APP_IMAGE_PATH = re.compile(
+    r"/[a-zA-Z0-9_-]+/(covers|small_covers|samples)/([a-zA-Z0-9]{2}/[a-zA-Z0-9_-]+\.(?:jpg|jpeg|png|webp))"
+)
+_LTX_MAGNET_NAME = re.compile(r"(?<![a-zA-Z0-9])LTX(?![a-zA-Z0-9])", re.IGNORECASE)
 
 # 模拟桌面 Chrome 的完整请求头，降低被 WAF 识别为脚本的概率
 HEADERS = {
@@ -160,9 +164,14 @@ def _app_image(value) -> str:
         host = parts.hostname or ""
     except ValueError:
         return ""
-    if (parts.scheme == "https" and parts.netloc.lower() == host
-            and host.endswith((".jdbstatic.com", ".javdb.com"))):
+    if parts.scheme != "https" or parts.netloc.lower() != host:
+        return ""
+    if host.endswith((".jdbstatic.com", ".javdb.com")):
         return url
+    if host == "tp.mllsh.com" and (path := _APP_IMAGE_PATH.fullmatch(parts.path)):
+        folder, filename = path.groups()
+        public_folder = "thumbs" if folder == "small_covers" else folder
+        return f"https://c0.jdbstatic.com/{public_folder}/{filename}"
     return ""
 
 
@@ -174,15 +183,27 @@ def _app_row(movie: dict, zone: str = "") -> Optional[dict]:
     thumb = _app_image(movie.get("thumb_url"))
     if not re.fullmatch(r"[a-zA-Z0-9]+", movie_id) or not code or not title or not (cover or thumb):
         return None
-    return {
+    fc2_num = javdb_app.fc2_number(code)
+    if fc2_num:
+        code = f"FC2-PPV-{fc2_num}"
+    elif zone == "fc2":
+        return None
+    crack_model = movie.get("crack_model")
+    row = {
         "source": SOURCE, "url": f"{JAVDB_BASE}/v/{movie_id}", "code": code, "title": title,
         "cover": cover or _hi_res_cover(thumb), "cover_thumb": thumb,
         "release_date": _app_text(movie.get("release_date")),
         "javdb_updated_at": _app_text(movie.get("updated_at"))[:10],
         "javdb_zone": zone or javdb_app.movie_zone(movie) or movie.get("_verified_zone", ""),
+        "javdb_preview_id": movie_id if movie.get("has_preview_video") is True else "",
+        "javdb_ltx_playable": (movie.get("can_play") is True and isinstance(crack_model, dict)
+                               and _app_text(crack_model.get("key")).lower() == "ltx"),
         "has_magnet": str(movie.get("magnets_count", "")).isdigit() and int(movie["magnets_count"]) > 0,
         "detail_loaded": False,
     }
+    if fc2_num:
+        row["sources"] = ["FC2", SOURCE]
+    return row
 
 
 async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dict]:
@@ -198,7 +219,7 @@ async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dic
     actors = movie.get("actors")
     tags = movie.get("tags")
     magnets = movie.get("magnets")
-    if not all(isinstance(value, list) for value in (actors, tags, magnets)):
+    if not isinstance(magnets, list) or any(value is not None and not isinstance(value, list) for value in (actors, tags)):
         return None
     preview_images = movie.get("preview_images")
     if preview_images is not None and not isinstance(preview_images, list):
@@ -217,35 +238,38 @@ async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dic
         if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[A-Z2-7]{32})", info_hash):
             continue
         size = item.get("size")
+        name = _app_text(item.get("name")) or _app_text(item.get("title"))
         resources.append({
-            "name": _app_text(item.get("name")) or _app_text(item.get("title")) or row["code"],
+            "name": name or row["code"],
             "link": f"magnet:?xt=urn:btih:{info_hash}",
             "size": f"{size} MB" if type(size) in (int, float) else _app_text(size),
             "date": _app_text(item.get("created_at"))[:10],
             "hd": item.get("hd") in (True, 1, "true", "1"),
             "subtitle": item.get("cnsub") in (True, 1, "true", "1"),
+            "is_ltx": bool(_LTX_MAGNET_NAME.search(name)),
         })
     if (magnets or row["has_magnet"]) and not resources:
         return None
 
     duration = movie.get("duration")
     actor_rows = [{"name": _app_text(item.get("name")), "avatar": _app_image(item.get("avatar_url"))}
-                  for item in actors if isinstance(item, dict) and _app_text(item.get("name"))]
+                  for item in (actors or []) if isinstance(item, dict) and _app_text(item.get("name"))]
     if actors and not actor_rows:
         return None
     row.update({
         "duration": f"{duration} 分钟" if type(duration) is int and duration > 0 else _app_text(duration),
         "director": _app_text(movie.get("director_name")),
         "studio": _app_text(movie.get("maker_name")),
-        "label": _app_text(movie.get("label_name")),
+        "label": _app_text(movie.get("label_name")) or _app_text(movie.get("publisher_name")),
         "series": _app_text(movie.get("series_name")),
         "score": str(movie["score"]) if type(movie.get("score")) in (int, float) else _app_text(movie.get("score")),
         "actors": actor_rows,
-        "tags": [name for item in tags
+        "tags": [name for item in (tags or [])
                  if (name := _app_text(item.get("name") if isinstance(item, dict) else item))],
         "samples": samples,
         "magnets": resources,
         "has_magnet": bool(resources),
+        "has_ltx_magnet": any(item["is_ltx"] for item in resources),
         "description": next((_app_text(movie.get(key)) for key in ("description", "summary", "synopsis")
                              if _app_text(movie.get(key))), ""),
         "detail_loaded": True,
@@ -595,15 +619,9 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list
 
 async def _latest_for_zone(zone: str, proxy: Optional[str], max_results: int,
                            prefer_app: bool) -> list[dict]:
-    app_rows = {}
-    if prefer_app:
-        movies = await asyncio.to_thread(javdb_app.fetch_latest, max_results, zone=zone)
-        for movie in movies:
-            if row := _app_row(movie, zone):
-                key = _app_code_key(row["code"]) or row["url"]
-                app_rows.setdefault(key, row)
-        if len(app_rows) >= max_results:
-            return list(app_rows.values())[:max_results]
+    app_rows = await fetch_app_latest(zone, max_results) if prefer_app else []
+    if len(app_rows) >= max_results:
+        return app_rows
     pages = max(3, min(max_results // 28 + 2, 8))
 
     def build(page):
@@ -618,7 +636,22 @@ async def _latest_for_zone(zone: str, proxy: Optional[str], max_results: int,
         items = await _fetch_list_only(
             lambda p: JAVDB_BASE + ("" if p == 1 else f"/?page={p}"),
             proxy, max_results, max_pages=pages, priority=PRIO_LATEST, reuse_connection=True)
-    return items if len(items) >= len(app_rows) else list(app_rows.values())
+    return items if len(items) >= len(app_rows) else app_rows
+
+
+async def fetch_app_latest(zone: str, max_results: int) -> list[dict]:
+    movies = await asyncio.to_thread(javdb_app.fetch_latest, max_results, zone=zone)
+    rows = {}
+    for movie in movies:
+        if row := _app_row(movie, zone):
+            key = _app_code_key(row["code"]) or row["url"]
+            rows.setdefault(key, row)
+    return list(rows.values())[:max_results]
+
+
+async def search_app_fc2(query: str, max_results: int) -> list[dict]:
+    movies = await asyncio.to_thread(javdb_app.fetch_search, query, max_results, zone="fc2")
+    return [row for movie in movies if (row := _app_row(movie, "fc2"))]
 
 
 # ──────────────────────────────────────────────

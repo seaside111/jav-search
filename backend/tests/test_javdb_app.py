@@ -4,11 +4,12 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from time import monotonic
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import javdb_app
-from scrapers import javdb
+from scrapers import _merge_lists, fc2, javdb
 
 
 MOVIE = {
@@ -23,6 +24,38 @@ SESSION = javdb_app.Session("https://api.example.test", "test-device", "test-tok
 
 
 class JavdbAppTests(unittest.TestCase):
+    def issue_challenge(self, seconds=60):
+        challenge_id = "a" * 32
+        with javdb_app._challenges_lock:
+            javdb_app._challenges[challenge_id] = javdb_app.LoginChallenge(
+                "upstream-key", SESSION.device_id, monotonic() + seconds,
+            )
+        self.addCleanup(javdb_app._challenges.pop, challenge_id, None)
+        return challenge_id
+
+    @patch("javdb_app.load_session", return_value=SESSION)
+    @patch("javdb_app._request")
+    def test_captcha_hides_upstream_key_and_rejects_reuse(self, request, _session):
+        request.side_effect = [
+            {"status": "ok", "captcha_key": "upstream-key", "image": "encoded-gif", "expires_in": 300},
+            {"status": "captcha_invalid"},
+        ]
+        challenge = javdb_app.request_login_challenge()
+        self.assertEqual(challenge["status"], "captcha_ready")
+        self.assertNotIn("upstream-key", json.dumps(challenge))
+        args = ("example", "password", challenge["challenge_id"], "code")
+        self.assertEqual(javdb_app.login_and_test(*args)["status"], "captcha_invalid")
+        self.assertEqual(javdb_app.login_and_test(*args)["status"], "captcha_expired")
+        self.assertEqual(request.call_count, 2)
+
+    @patch("javdb_app._request")
+    def test_missing_and_expired_challenges_do_not_submit_password(self, request):
+        self.assertEqual(javdb_app.login_and_test("example", "password")["status"], "captcha_required")
+        self.assertEqual(javdb_app.login_and_test(
+            "example", "password", self.issue_challenge(-1), "code",
+        )["status"], "captcha_expired")
+        request.assert_not_called()
+
     @patch("javdb_app.load_session", return_value=None)
     @patch("javdb_app._request")
     def test_missing_session_calls_no_upstream(self, request, _session):
@@ -63,6 +96,11 @@ class JavdbAppTests(unittest.TestCase):
         self.assertEqual(javdb_app.fetch_latest(2), [MOVIE, second])
         self.assertEqual([call.args[1:3] for call in browse.call_args_list], [(1, 2), (2, 2)])
 
+    @patch("javdb_app._browse_recent", side_effect=[{"movies": [MOVIE]}, {"status": "request_failed"}])
+    @patch("javdb_app.load_session", return_value=SESSION)
+    def test_latest_keeps_successful_pages_when_next_page_fails(self, _session, _browse):
+        self.assertEqual(javdb_app.fetch_latest(2, zone="fc2"), [MOVIE])
+
     @patch("javdb_app._request")
     @patch("javdb_app.load_session", return_value=SESSION)
     def test_search_labels_only_unambiguous_zone_membership(self, _session, request):
@@ -77,6 +115,18 @@ class JavdbAppTests(unittest.TestCase):
         self.assertNotIn("_verified_zone", rows[1])
         self.assertEqual(request.call_args_list[-1].kwargs["query"], "Example")
 
+    @patch("javdb_app.load_session", return_value=SESSION)
+    @patch("javdb_app._request")
+    def test_preview_accepts_only_the_official_javdb_preview_endpoint(self, request, _session):
+        path = "/api/v1/movies/ttm3u8/preview/1234/0/720p.m3u8"
+        url = f"https://javdb.com{path}?t=123&sign=test"
+        request.return_value = {"url": url}
+        self.assertEqual(javdb_app.fetch_preview("Example1"), url)
+        request.assert_called_once_with("preview", SESSION, movie_id="Example1", timeout=javdb_app.LATEST_APP_TIMEOUT)
+        for bad in (f"https://javdb.com.evil.test{path}", "https://javdb.com/a.m3u8"):
+            request.return_value = {"url": bad}
+            self.assertEqual(javdb_app.fetch_preview("Example1"), "")
+
     @patch("javdb_app.subprocess.run")
     def test_login_passes_password_only_on_stdin_and_persists_token(self, run):
         password = " 密碼+&=%#?! "
@@ -86,6 +136,8 @@ class JavdbAppTests(unittest.TestCase):
             if payload["operation"] == "login":
                 self.assertEqual(payload["username"], "user@example.test")
                 self.assertEqual(payload["password"], password)
+                self.assertEqual(payload["captcha"], "code")
+                self.assertEqual(payload["captcha_key"], "upstream-key")
                 data = {"status": "ok", "host": SESSION.host, "token": SESSION.token}
             else:
                 self.assertEqual(payload["token"], SESSION.token)
@@ -98,7 +150,7 @@ class JavdbAppTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "javdb-app-session.json"
             with patch.object(javdb_app, "_session_path", return_value=path):
-                result = javdb_app.login_and_test(" user@example.test ", password)
+                result = javdb_app.login_and_test(" user@example.test ", password, self.issue_challenge(), " code ")
                 self.assertTrue(result["logged_in"])
                 self.assertNotIn(SESSION.token, json.dumps(result))
                 self.assertEqual(set(json.loads(path.read_text())), {"host", "device_id", "token", "username"})
@@ -115,7 +167,7 @@ class JavdbAppTests(unittest.TestCase):
             path = Path(root) / "javdb-app-session.json"
             with patch.object(javdb_app, "_session_path", return_value=path):
                 javdb_app._save_session(SESSION)
-                self.assertEqual(javdb_app.login_and_test("example", "password"),
+                self.assertEqual(javdb_app.login_and_test("example", "password", self.issue_challenge(), "code"),
                                  {"status": "login_rejected", "logged_in": False})
                 self.assertEqual(javdb_app.load_session(), SESSION)
 
@@ -132,14 +184,23 @@ class JavdbAppTests(unittest.TestCase):
         for status in ("route_unavailable", "login_timeout", "login_rejected", "login_transport_error"):
             with self.subTest(status=status):
                 request.return_value = {"status": status, "error": "private"}
-                self.assertEqual(javdb_app.login_and_test("example", "password"),
+                self.assertEqual(javdb_app.login_and_test("example", "password", self.issue_challenge(), "code"),
                                  {"status": status, "logged_in": False})
         request.return_value = {"status": "login_http_error", "http_status": 403, "error": "private"}
-        self.assertEqual(javdb_app.login_and_test("example", "password"),
+        self.assertEqual(javdb_app.login_and_test("example", "password", self.issue_challenge(), "code"),
                          {"status": "login_http_error", "http_status": 403, "logged_in": False})
 
 
 class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
+    def test_app_images_use_public_web_cdn(self):
+        for app_folder, public_folder in (("covers", "covers"), ("small_covers", "thumbs"), ("samples", "samples")):
+            self.assertEqual(
+                javdb._app_image(f"https://tp.mllsh.com/app_path1/{app_folder}/ab/Example1.jpg"),
+                f"https://c0.jdbstatic.com/{public_folder}/ab/Example1.jpg",
+            )
+        self.assertEqual(javdb._app_image("https://tp.mllsh.com.evil.test/app_path1/covers/ab/Example1.jpg"), "")
+        self.assertEqual(javdb._app_image("https://tp.mllsh.com/app_path1/covers/ab/../bad.jpg"), "")
+
     @patch.object(javdb, "app_enabled", return_value=False)
     @patch.object(javdb_app, "fetch_latest")
     @patch.object(javdb, "_fetch_list_only", new_callable=AsyncMock)
@@ -212,10 +273,12 @@ class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_detail_maps_actors_samples_synopsis_and_magnets(self, fetch):
         image = "https://c0.jdbstatic.com/preview/Example1.jpg"
         fetch.return_value = {
-            **MOVIE, "movie_type": 1, "actors": [{"name": "Example Actor", "avatar_url": image}],
+            **MOVIE, "type": 1, "actors": [{"name": "Example Actor", "avatar_url": image}],
             "tags": [{"name": "Example Tag"}], "synopsis": "Example overview",
-            "preview_images": [{"large_url": image}], "has_preview_images": True,
-            "magnets": [{"hash": "a" * 40, "name": "Example", "cnsub": True}],
+            "preview_images": [{"large_url": image}], "has_preview_images": True, "has_preview_video": True,
+            "can_play": True, "crack_model": {"key": "ltx"},
+            "magnets": [{"hash": "a" * 40, "name": "Example-LTX", "cnsub": True},
+                        {"hash": "b" * 40, "name": "EXAMPLE-LTXOTHER"}],
         }
         row = await javdb.fetch_app_detail("https://javdb.com/v/Example1", SESSION)
         self.assertEqual(row["javdb_zone"], "uncensored")
@@ -223,5 +286,63 @@ class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["samples"], [image])
         self.assertEqual(row["description"], "Example overview")
         self.assertTrue(row["magnets"][0]["subtitle"])
+        self.assertTrue(row["magnets"][0]["is_ltx"])
+        self.assertFalse(row["magnets"][1]["is_ltx"])
+        self.assertTrue(row["javdb_ltx_playable"])
+        self.assertTrue(row["has_ltx_magnet"])
+        self.assertEqual(row["javdb_preview_id"], "Example1")
+        self.assertNotIn("preview_video_url", row)
+        fetch.return_value.update(actors=None, tags=None)
+        row = await javdb.fetch_app_detail("https://javdb.com/v/Example1", SESSION)
+        self.assertEqual(row["actors"], [])
+        self.assertEqual(row["samples"], [image])
         fetch.return_value["preview_images"] = []
         self.assertIsNone(await javdb.fetch_app_detail("https://javdb.com/v/Example1", SESSION))
+
+    @patch.object(javdb, "app_enabled", return_value=True)
+    @patch.object(javdb_app, "fetch_latest")
+    @patch.object(fc2._sukebei, "fetch_fc2_latest", new_callable=AsyncMock)
+    async def test_fc2_app_latest_normalizes_number_and_skips_other_sources_when_full(self, legacy, latest, _enabled):
+        latest.return_value = [{**MOVIE, "number": "FC2-1234567"}]
+        rows = await fc2.get_latest(max_results=1)
+        self.assertEqual(rows[0]["code"], "FC2-PPV-1234567")
+        self.assertEqual(rows[0]["javdb_zone"], "fc2")
+        self.assertEqual(rows[0]["sources"], ["FC2", "JavDB"])
+        latest.assert_called_once_with(1, zone="fc2")
+        legacy.assert_not_awaited()
+
+    @patch.object(javdb, "app_enabled", return_value=True)
+    @patch.object(javdb_app, "fetch_latest")
+    @patch.object(fc2, "_sukebei_enabled", return_value=True)
+    @patch.object(fc2._sukebei, "fetch_fc2_latest", new_callable=AsyncMock)
+    @patch.object(fc2, "_enrich_list_missav", new_callable=AsyncMock, side_effect=lambda items, _proxy: items)
+    @patch.object(fc2, "_schedule_prewarm")
+    async def test_fc2_app_latest_keeps_metadata_when_legacy_source_supplies_missing_rows(
+            self, _prewarm, _enrich, legacy, _legacy_enabled, latest, _enabled):
+        latest.return_value = [{**MOVIE, "number": "FC2-1234567"}]
+        legacy.return_value = [{"code": "FC2-PPV-1234567", "title": "Legacy title"},
+                               {"code": "FC2-PPV-1234566", "title": "Supplement"}]
+        rows = await fc2.get_latest(max_results=2)
+        self.assertEqual([row["title"] for row in rows], [MOVIE["title"], "Supplement"])
+
+    @patch.object(javdb, "app_enabled", return_value=True)
+    @patch.object(javdb_app, "fetch_search")
+    @patch.object(fc2, "fetch_detail", new_callable=AsyncMock, return_value=None)
+    async def test_fc2_app_search_requires_exact_number_before_skipping_fallback(self, legacy, search, _enabled):
+        search.return_value = [{**MOVIE, "number": "FC2-1234567"}]
+        rows = await fc2.search_list("FC2 PPV 1234567", "code", max_results=1)
+        self.assertEqual(rows[0]["code"], "FC2-PPV-1234567")
+        search.assert_called_once_with("FC2-1234567", 20, zone="fc2")
+        legacy.assert_not_awaited()
+        await fc2.search_list("FC2-1234568", "code", max_results=1)
+        legacy.assert_awaited_once()
+
+    def test_fc2_aliases_merge_without_losing_app_metadata(self):
+        web = {"code": "FC2-7654321", "source": "JavBus", "url": "https://example.test/item"}
+        app = {"code": "FC2-PPV-7654321", "source": "JavDB", "url": "https://javdb.com/v/Example1",
+               "sources": ["FC2", "JavDB"], "has_ltx_magnet": True, "javdb_preview_id": "Example1"}
+        rows = _merge_lists([("javbus", [web]), ("fc2", [app])])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["javdb_preview_id"], "Example1")
+        self.assertTrue(rows[0]["has_ltx_magnet"])
+        self.assertEqual(rows[0]["sources"], ["JavBus", "FC2", "JavDB"])

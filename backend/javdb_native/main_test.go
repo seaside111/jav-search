@@ -14,6 +14,8 @@ func TestLoginFailure(t *testing.T) {
 		status string
 	}{
 		{&javdb.APIError{Action: "Rejected", Message: "private upstream response"}, "login_rejected"},
+		{&javdb.APIError{Action: "UpgradeRequired"}, "upgrade_required"},
+		{&javdb.APIError{Action: "InvalidCaptcha"}, "captcha_invalid"},
 		{context.DeadlineExceeded, "login_timeout"},
 		{errors.New("http 403: private upstream response"), "login_http_error"},
 		{errors.New("TLS connection failed"), "login_transport_error"},
