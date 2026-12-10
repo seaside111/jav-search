@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import javdb_app
-from scrapers import _merge_lists, fc2, javdb
+from scrapers import _merge_lists, enrich, fc2, javdb
 
 
 MOVIE = {
@@ -101,6 +101,14 @@ class JavdbAppTests(unittest.TestCase):
     def test_latest_keeps_successful_pages_when_next_page_fails(self, _session, _browse):
         self.assertEqual(javdb_app.fetch_latest(2, zone="fc2"), [MOVIE])
 
+    @patch("javdb_app.load_session", return_value=SESSION)
+    @patch("javdb_app._request", return_value={"status": "auth_required"})
+    def test_rejected_session_is_distinct_from_network_failure(self, _request, _session):
+        self.assertEqual(javdb_app.check_app_api(), {"status": "session_expired", "logged_in": False})
+        diagnostics = {}
+        self.assertEqual(javdb_app.fetch_latest(60, diagnostics=diagnostics), [])
+        self.assertEqual(diagnostics, {"app": "session_expired"})
+
     @patch("javdb_app._request")
     @patch("javdb_app.load_session", return_value=SESSION)
     def test_search_labels_only_unambiguous_zone_membership(self, _session, request):
@@ -120,12 +128,16 @@ class JavdbAppTests(unittest.TestCase):
     def test_preview_accepts_only_the_official_javdb_preview_endpoint(self, request, _session):
         path = "/api/v1/movies/ttm3u8/preview/1234/0/720p.m3u8"
         url = f"https://javdb.com{path}?t=123&sign=test"
-        request.return_value = {"url": url}
-        self.assertEqual(javdb_app.fetch_preview("Example1"), url)
+        request.return_value = {"status": "ok", "url": url}
+        self.assertEqual(javdb_app.check_preview("Example1"), {"status": "available", "url": url})
         request.assert_called_once_with("preview", SESSION, movie_id="Example1", timeout=javdb_app.LATEST_APP_TIMEOUT)
         for bad in (f"https://javdb.com.evil.test{path}", "https://javdb.com/a.m3u8"):
-            request.return_value = {"url": bad}
-            self.assertEqual(javdb_app.fetch_preview("Example1"), "")
+            request.return_value = {"status": "ok", "url": bad}
+            self.assertEqual(javdb_app.check_preview("Example1"), {"status": "unavailable"})
+        request.return_value = {"status": "ok", "url": None}
+        self.assertEqual(javdb_app.check_preview("Example1"), {"status": "missing"})
+        request.return_value = {"status": "auth_required"}
+        self.assertEqual(javdb_app.check_preview("Example1"), {"status": "session_expired"})
 
     @patch("javdb_app.subprocess.run")
     def test_login_passes_password_only_on_stdin_and_persists_token(self, run):
@@ -192,6 +204,49 @@ class JavdbAppTests(unittest.TestCase):
 
 
 class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
+    @patch.object(javdb, "_runtime_options", return_value={"latest_mixed": True, "app_api_enabled": True})
+    @patch.object(javdb_app, "load_session", return_value=SESSION)
+    @patch.object(javdb_app, "_browse_recent")
+    @patch.object(javdb, "_fetch_list_only", new_callable=AsyncMock)
+    async def test_mixed_homepage_collects_120_across_multiple_app_pages(self, web, browse, _session, _opts):
+        def page(_session, page, limit, _timeout, *, zone):
+            return {"status": "ok", "movies": [
+                {**MOVIE, "id": f"{zone}{n}", "number": f"{zone}-{n:03d}"}
+                for n in range((page - 1) * limit, page * limit)
+            ]}
+        browse.side_effect = page
+        diagnostic = {}
+        rows = await javdb.get_latest(max_results=120, diagnostics=diagnostic)
+        self.assertEqual(len(rows), 120)
+        self.assertEqual(sum(row["javdb_zone"] == "uncensored" for row in rows), 60)
+        self.assertEqual({call.args[1] for call in browse.call_args_list}, {1, 2})
+        self.assertEqual(diagnostic["returned"], 120)
+        web.assert_not_awaited()
+
+    @patch.object(javdb, "_runtime_options", return_value={"latest_mixed": True, "app_api_enabled": True, "flaresolverr_url": "http://example.test:8191"})
+    @patch.object(javdb_app, "load_session", return_value=SESSION)
+    @patch.object(javdb_app, "_browse_recent", return_value={"status": "auth_required"})
+    @patch.object(javdb, "_fetch_html", new_callable=AsyncMock)
+    @patch.object(javdb, "_parse_list")
+    async def test_expired_app_session_reports_web_fallback_and_web_latest_paginates(self, parse, fetch, _browse, _session, _opts):
+        fetch.side_effect = lambda url, *_args, **_kwargs: (url, 200, None)
+        parse.side_effect = lambda url: [{"code": f"{url}-{i}"} for i in range(40)]
+        diagnostic = {}
+        rows = await javdb.get_latest(max_results=120, diagnostics=diagnostic)
+        self.assertEqual(len(rows), 120)
+        self.assertEqual(diagnostic["zones"]["uncensored"], {"app": "session_expired", "web": True})
+        self.assertEqual(sum("page=2" in c.args[0] for c in fetch.await_args_list), 2)
+
+    @patch("config_manager.load", return_value={"javdb_app_enabled": True, "javdb_flaresolverr_url": "http://example.test:8191"})
+    @patch("scrapers.load_session", return_value=SESSION)
+    @patch.object(javdb, "fetch_detail", new_callable=AsyncMock)
+    @patch.object(javdb, "fetch_app_detail", new_callable=AsyncMock, return_value=None)
+    async def test_app_background_enrichment_does_not_fall_back_to_web(self, app, web, _session, _config):
+        rows = await enrich([{"source": "javdb", "url": "https://javdb.com/v/Example1"}], app_only=True)
+        self.assertEqual(rows, [None])
+        app.assert_awaited_once()
+        web.assert_not_awaited()
+
     def test_app_images_use_public_web_cdn(self):
         for app_folder, public_folder in (("covers", "covers"), ("small_covers", "thumbs"), ("samples", "samples")):
             self.assertEqual(

@@ -645,7 +645,7 @@
     </select>
     <button class="btn" id="searchBtn" onclick="doSearch()">搜索</button>
   </div>
-  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.2</div>
+  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.3</div>
   <button class="btn-icon" onclick="openTasks()">任务</button>
   <button class="btn-icon" onclick="openSettings()">
     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -785,6 +785,10 @@
             <span class="setting-hint">登录后，首页、影片搜索和详情优先使用 App API。FC2 启用时也会优先从 App API 取数，原有来源负责补足。</span>
           </div>
           <div class="setting-row">
+            <label class="source-chk"><input type="checkbox" id="cfgJavdbPrefetchExtras"> 网页回退时在后台补全列表信息</label>
+            <span class="setting-hint">通过 App API 浏览时，当前页会自动补全演员、标签和 LTX 信息。网页回退可开启逐条补全。</span>
+          </div>
+          <div class="setting-row">
             <label class="setting-label" for="cfgJavdbAppUsername">JavDB 用户名或邮箱</label>
             <input class="setting-input" id="cfgJavdbAppUsername" type="text" autocomplete="off">
           </div>
@@ -882,7 +886,7 @@
           <div class="setting-row">
             <label class="setting-label" for="cfgLatestJavdb">首页最新数量 · JavDB</label>
             <input class="setting-input" id="cfgLatestJavdb" type="number" value="40" min="12" max="200">
-            <span class="setting-hint">直连可抓取多页。手动配置 FlareSolverr 地址时，每个分区最多抓一页。</span>
+            <span class="setting-hint">有码与无码共用此上限。App API 会翻页取数，网页回退也会在请求时限内翻页。</span>
           </div>
           <div class="setting-row">
             <label class="source-chk"><input type="checkbox" id="cfgLatestJavdbMixed"> 首页合并 JavDB 有码和无码</label>
@@ -1406,6 +1410,9 @@ let configuredSources = [];        // 配置里启用的全部刮削来源（详
 let configuredLatestSources = [];  // 配置里启用的首页最新来源
 let configuredLatestJavdbLimit = 40;
 let configuredJavdbAppEnabled = false;
+let configuredJavdbAppSessionSaved = false;
+let configuredJavdbPrefetchExtras = false;
+let javdbLatestState = null;
 let configuredLatestJavdbMixed = false;
 // V1.4.3：走 FlareSolverr 的「慢源」（详情按需单条补全，不批量预取，避免压垮 FlareSolverr）
 let lazyDetailSources = [];
@@ -1413,6 +1420,18 @@ let lazyDetailSources = [];
 function isLazyItem(m) {
   const src = (m.source || '').toLowerCase();
   return lazyDetailSources.includes(src);
+}
+
+function javdbAppNeedsLogin() {
+  return Object.values(javdbLatestState?.zones || {}).some(zone => ['session_expired', 'login_required'].includes(zone.app));
+}
+
+function javdbCardUrl(m) {
+  return detailSourceUrl(m, 'javdb') || (normalizedSource(m.source) === 'javdb' ? m.url : '');
+}
+
+function appCanEnrichJavdb() {
+  return configuredJavdbAppEnabled && configuredJavdbAppSessionSaved && !javdbAppNeedsLogin();
 }
 
 // ══════════════════════════════════════════
@@ -1801,16 +1820,18 @@ function mergeDetail(base, d) {
 function ensurePageDetails(p) {
   const totalPages = viewTotalPages();
   if (p < 1 || p > totalPages) return Promise.resolve();
-  if (pageEnrichPromise[p]) return pageEnrichPromise[p];
+  const javdbPromise = queueJavdbDetails(p);
+  if (pageEnrichPromise[p]) return Promise.all([pageEnrichPromise[p], javdbPromise]);
 
   // 跳过「慢源」（走 FlareSolverr 的 JavDB/FC2）的批量预取：FlareSolverr 单实例不支持并发，
   // 批量预取会塞满它、且让你点开单条详情时排长队。慢源详情改为「点开时单条按需补全」
   //（openDetail → ensureItemDetail）。直连快源照常批量预取。
   const idxs = pageIndices(p).filter(i => {
     const m = currentResults[i];
-    return m && !m.detail_loaded && !isLazyItem(m);
+    return m && !m.detail_loaded && !isLazyItem(m) &&
+      !(normalizedSource(m.source) === 'javdb' && (appCanEnrichJavdb() || configuredJavdbPrefetchExtras));
   });
-  if (!idxs.length) return Promise.resolve();
+  if (!idxs.length) return javdbPromise;
 
   const generation = resultsGeneration;
   const bases = idxs.map(i => currentResults[i]);
@@ -1843,7 +1864,58 @@ function ensurePageDetails(p) {
     }
   })();
   pageEnrichPromise[p] = promise;
-  return promise;
+  promise.then(() => { if (pageEnrichPromise[p] === promise) delete pageEnrichPromise[p]; });
+  return Promise.all([promise, javdbPromise]);
+}
+
+let javdbDetailQueue = Promise.resolve();
+const queuedJavdbDetails = new WeakSet();
+function queueJavdbDetails(page) {
+  const appOnly = appCanEnrichJavdb();
+  if (!appOnly && !configuredJavdbPrefetchExtras) return Promise.resolve();
+  const generation = resultsGeneration;
+  const candidates = pageIndices(page).flatMap(idx => {
+    const movie = currentResults[idx];
+    const url = movie && javdbCardUrl(movie);
+    if (!url || queuedJavdbDetails.has(movie) || movie._extra_detail_state?.javdb === 'ok' ||
+        (normalizedSource(movie.source) === 'javdb' && movie.detail_loaded)) return [];
+    queuedJavdbDetails.add(movie);
+    return [{ idx, movie, url }];
+  });
+  if (!candidates.length) return Promise.resolve();
+
+  javdbDetailQueue = javdbDetailQueue.then(async () => {
+    const size = appOnly ? 3 : 1;
+    for (let offset = 0; offset < candidates.length; offset += size) {
+      const visible = new Set(generation === resultsGeneration && page === currentPage ? pageIndices(page) : []);
+      const portion = candidates.slice(offset, offset + size);
+      const batch = portion.filter(({ idx, movie }) => visible.has(idx) && currentResults[idx] === movie &&
+        (appOnly ? appCanEnrichJavdb() : configuredJavdbPrefetchExtras));
+      portion.filter(item => !batch.includes(item)).forEach(({movie}) => queuedJavdbDetails.delete(movie));
+      if (!batch.length) continue;
+      try {
+        const response = await fetch(`${API}/api/details`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ app_only: appOnly, items: batch.map(({ movie, url }) => ({ url, source: 'javdb', code: movie.code || '' })) }),
+          signal: AbortSignal.timeout(appOnly ? 8000 : 80000),
+        });
+        const result = await safeJson(response);
+        if (generation !== resultsGeneration) continue;
+        const changed = new Set();
+        for (const [i, {idx, movie, url}] of batch.entries()) {
+          const detail = result.results?.[i];
+          if (!detail || currentResults[idx] !== movie) continue;
+          if (normalizedSource(movie.source) === 'javdb') mergeDetail(movie, detail);
+          else mergeExtraDetail(movie, detail, 'JavDB', url);
+          (movie._extra_detail_state ||= {}).javdb = 'ok';
+          changed.add(idx);
+          if (detailStillOpen(idx)) refreshDetailContent(idx);
+        }
+        if (changed.size) upgradePageCards(currentPage, changed);
+      } catch { /* 详情页仍可单独重试 */ }
+    }
+  });
+  return javdbDetailQueue;
 }
 
 // JavDB 作为主来源且列表未解析出封面时的唯一封面兜底。
@@ -1874,8 +1946,9 @@ async function ensureMissingJavdbCovers(p) {
 }
 
 // 详情到达后，就地升级当前页未被「翻译/已展开资源」占用的卡片正文
-function upgradePageCards(p) {
+function upgradePageCards(p, changed = null) {
   for (const i of pageIndices(p)) {
+    if (changed && !changed.has(i)) continue;
     const card = document.querySelector(`.card[data-idx="${i}"]`);
     if (!card) continue;
     // 封面升级：详情可能返回更清晰/不同的大封面，就地替换 <img src>，
@@ -1891,9 +1964,14 @@ function upgradePageCards(p) {
         coverImg.src = want;
       }
     }
-    if (card.dataset.translated === '1') continue;   // 保留用户翻译结果
+    if (translatingCards.has(i)) continue;
     const body = card.querySelector('.card-body');
-    if (body) body.innerHTML = cardBodyInner(currentResults[i], i);
+    if (!body) continue;
+    const translatedTitle = card.dataset.translated === '1' ? body.querySelector('.card-title') : null;
+    const translatedDescription = body.querySelector('.description.translated');
+    body.innerHTML = cardBodyInner(m, i);
+    if (translatedTitle) body.querySelector('.card-title').replaceWith(translatedTitle);
+    if (translatedDescription) body.querySelector('.description')?.replaceWith(translatedDescription);
   }
 }
 
@@ -1942,6 +2020,12 @@ function javdbZoneLabel(zone) {
   return ({ censored: '有码', uncensored: '无码', western: '欧美', fc2: 'FC2' })[zone] || '';
 }
 
+function ltxLabelFor(m) {
+  if (m.has_ltx_magnet) return 'LTX 磁链';
+  if (m.javdb_ltx_playable) return 'LTX 可播放';
+  return (m.tags || []).some(tag => String(tag).trim().toUpperCase() === 'LTX') ? 'LTX' : '';
+}
+
 // 卡片正文（可在详情补全后单独重渲染，不影响 footer / 资源抽屉 / 翻译态）
 function cardBodyInner(m, idx) {
   const actors = (m.actors || []).slice(0, 6).map(a => `
@@ -1952,7 +2036,8 @@ function cardBodyInner(m, idx) {
       ${escHtml(a.name)}
     </div>`).join('');
 
-  const tags = (m.tags || []).slice(0, 8).map(t =>
+  const ltxLabel = ltxLabelFor(m);
+  const tags = (m.tags || []).filter(t => !ltxLabel || String(t).trim().toUpperCase() !== 'LTX').slice(0, 8).map(t =>
     `<span class="tag" onclick="searchTag('${escAttr(t)}')">${escHtml(t)}</span>`).join('');
 
   const normalizedTags = (m.tags || []).map(t => String(t).trim());
@@ -1969,8 +2054,7 @@ function cardBodyInner(m, idx) {
   ].filter(([,v]) => v).map(([label, value]) =>
     `<div class="meta-row"><span class="meta-label">${label}</span><span class="meta-value">${escHtml(value)}</span></div>`
   ).join('');
-  const ltxLabel = m.has_ltx_magnet ? 'LTX 磁链' : m.javdb_ltx_playable ? 'LTX 可播放' : '';
-  const ltxRow = ltxLabel ? `<div class="meta-row"><span class="ltx-mark">${ltxLabel}</span></div>` : '';
+  const ltxBadge = ltxLabel ? `<span class="tag ltx-mark" title="${ltxLabel}">LTX</span>` : '';
 
   const desc = m.description ? `<div class="description" id="desc-${idx}" onclick="openDetail(${idx})" title="点击查看完整简介">${escHtml(m.description)}</div>` : '';
 
@@ -1979,9 +2063,9 @@ function cardBodyInner(m, idx) {
   return `
     <div class="card-code">${escHtml(m.code || '')}</div>
     <div class="card-title" onclick="openDetail(${idx})" title="点击查看详情">${escHtml(m.title || '')}</div>
-    ${metaRows || ltxRow ? `<div class="card-meta">${metaRows}${ltxRow}</div>` : ''}
+    ${metaRows ? `<div class="card-meta">${metaRows}</div>` : ''}
     ${actors ? `<div class="actors-row">${actors}</div>` : ''}
-    ${zoneBadge || tags || workType ? `<div class="tags-row">${zoneBadge}${workType}${tags}</div>` : ''}
+    ${zoneBadge || ltxBadge || tags || workType ? `<div class="tags-row">${zoneBadge}${ltxBadge}${workType}${tags}</div>` : ''}
     ${desc}`;
 }
 
@@ -2364,6 +2448,7 @@ async function translateCard(idx, btn) {
   } finally {
     translatingCards.delete(idx);
     btn.classList.remove('translating');
+    if (card.isConnected) upgradePageCards(currentPage, new Set([idx]));
   }
 }
 
@@ -2447,7 +2532,7 @@ function renderDetailExtra(m, idx) {
   const samplesHtml = (m.samples || []).map(s => {
     // 缩略图与「点开大图」都走后端图片代理：代理带正确 Referer + 出口代理抓取，
     // 这样即便客户端本机没有代理，也能正常查看原图（原始 CDN 多有防盗链/需代理）。
-    const proxied = API + '/api/img?url=' + encodeURIComponent(s);
+    const proxied = API + '/api/img?url=' + encodeURIComponent(s) + '&proxy_only=1';
     // 点击不再新开标签页，改为弹出灯箱放大（再点关闭）
     return `<div class="detail-sample" onclick="openLightbox('${escAttr(proxied)}')">
       <img src="${escAttr(proxied)}" loading="lazy" onerror="this.parentNode.style.display='none'">
@@ -2493,7 +2578,7 @@ function mergeExtraDetail(m, d, source, resolvedUrl) {
   if (!m || !d) return;
   // 补充来源不覆盖主来源的标题/封面，只填主来源欠缺的详情字段。
   const scalarFields = ['description', 'release_date', 'duration', 'director', 'studio',
-    'label', 'series', 'score', 'score_count', 'javdb_zone', 'javdb_updated_at', 'javdb_preview_id',
+    'label', 'series', 'score', 'score_count', 'javdb_zone', 'javdb_updated_at', 'javdb_preview_id', 'javdb_preview_status',
     'javdb_ltx_playable', 'has_ltx_magnet'];
   scalarFields.forEach(key => { if (!m[key] && d[key]) m[key] = d[key]; });
   ['actors', 'tags', 'samples', 'magnets'].forEach(key => {
@@ -2589,8 +2674,10 @@ function buildDetailContent(m, idx) {
       ${escHtml(a.name)}
     </div>`).join('');
 
-  const tagsHtml = (m.tags || []).map(t =>
-    `<span class="detail-tag" onclick="searchTag('${escAttr(t)}')">${escHtml(t)}</span>`).join('');
+  const ltxLabel = ltxLabelFor(m);
+  const tagsHtml = (ltxLabel ? `<span class="detail-tag ltx-mark" title="${ltxLabel}">LTX</span>` : '') +
+    (m.tags || []).filter(t => !ltxLabel || String(t).trim().toUpperCase() !== 'LTX').map(t =>
+      `<span class="detail-tag" onclick="searchTag('${escAttr(t)}')">${escHtml(t)}</span>`).join('');
 
   const descHtml = m.description
     ? `<div><div class="detail-section-label">简介</div><div class="detail-desc" id="detail-desc">${escHtml(m.description)}</div></div>`
@@ -2606,7 +2693,7 @@ function buildDetailContent(m, idx) {
       ${metaItems ? `<div><div class="detail-section-label">基本信息</div><div class="detail-meta-grid">${metaItems}</div></div>` : ''}
       ${actorsHtml ? `<div><div class="detail-section-label">演员</div><div class="detail-actors">${actorsHtml}</div></div>` : ''}
       ${tagsHtml ? `<div><div class="detail-section-label">类型标签</div><div class="detail-tags">${tagsHtml}</div></div>` : ''}
-      ${configuredJavdbAppEnabled && m.javdb_preview_id ? `<div><button class="detail-btn" type="button" onclick="openJavdbPreview(${idx})">播放预告片</button></div>` : ''}
+      ${renderJavdbPreview(m, idx)}
       <div id="detail-extra">${renderDetailExtra(m, idx)}</div>
       ${descHtml}
       <div class="detail-actions">
@@ -2626,6 +2713,23 @@ function buildDetailContent(m, idx) {
     </div>`;
 
   return content;
+}
+
+function javdbPreviewId(m) {
+  return m?.javdb_preview_id || (m && /^https?:\/\/(?:www\.)?javdb\.com\/v\/([a-zA-Z0-9]+)(?:[?#].*)?$/.exec(javdbCardUrl(m))?.[1]) || '';
+}
+
+function renderJavdbPreview(m, idx) {
+  if (!javdbPreviewId(m)) return '';
+  let content;
+  if (!configuredJavdbAppEnabled) content = '启用 JavDB App API 后可检查预告片。';
+  else if (!appCanEnrichJavdb()) content = '请在设置中登录或重新登录 JavDB App API。';
+  else if (m.javdb_preview_status === 'missing') content = 'JavDB 未提供这部影片的预告片。';
+  else {
+    const label = m.javdb_preview_status === 'available' || m.javdb_preview_id ? '播放预告片' : '检查预告片';
+    content = `<button class="detail-btn" type="button" onclick="openJavdbPreview(${idx})">${label}</button>`;
+  }
+  return `<div><div class="detail-section-label">预告片</div><div class="setting-hint">${content}</div></div>`;
 }
 
 // 详情弹窗是否仍开着且仍停在 idx 这一条（异步补抓回来后判断是否还要刷新）
@@ -2705,7 +2809,8 @@ function loadJavdbHlsPlayer() {
 }
 
 async function openJavdbPreview(idx) {
-  const id = currentResults[idx]?.javdb_preview_id;
+  const movie = currentResults[idx];
+  const id = javdbPreviewId(movie);
   if (!id || javdbPreviewDialog.open) return;
   const status = document.getElementById('javdbPreviewStatus');
   const fallback = document.getElementById('javdbPreviewFallback');
@@ -2717,7 +2822,7 @@ async function openJavdbPreview(idx) {
   javdbPreviewRequest = request;
   const showError = () => {
     if (request.signal.aborted) return;
-    status.textContent = '当前网络或浏览器无法播放这段预告片。';
+    status.textContent = '未能播放预告片，请检查项目代理后重试。';
     fallback.hidden = false;
   };
   javdbPreviewVideo.onloadeddata = () => { status.textContent = ''; };
@@ -2726,9 +2831,24 @@ async function openJavdbPreview(idx) {
     const response = await fetch(`${API}/api/javdb/app/preview/${encodeURIComponent(id)}`, {
       cache: 'no-store', signal: request.signal,
     });
-    if (!response.ok) throw new Error('preview unavailable');
-    const { url } = await response.json();
+    const { status: previewStatus, url } = await safeJson(response);
     if (request.signal.aborted) return;
+    if (!response.ok) {
+      if (previewStatus === 'missing') {
+        movie.javdb_preview_status = 'missing';
+        status.textContent = 'JavDB 未提供这部影片的预告片。';
+      } else if (['login_required', 'session_expired'].includes(previewStatus)) {
+        configuredJavdbAppSessionSaved = false;
+        status.textContent = '请在设置中重新登录 JavDB App API。';
+      } else {
+        showError();
+      }
+      refreshDetailContent(idx);
+      return;
+    }
+    if (typeof url !== 'string' || !url.startsWith('/api/javdb/app/preview-media/')) throw new Error('Invalid playback URL');
+    movie.javdb_preview_status = 'available';
+    movie.javdb_preview_id = id;
     if (javdbPreviewVideo.canPlayType('application/vnd.apple.mpegurl')) {
       javdbPreviewVideo.src = url;
       javdbPreviewVideo.play().catch(() => { if (!request.signal.aborted) status.textContent = '点击播放器中的播放按钮。'; });
@@ -2842,6 +2962,7 @@ async function openSettings() {
     document.getElementById('cfgJavdbFlareProxy').checked = cfg.javdb_flaresolverr_use_proxy !== false;
     document.getElementById('cfgJavdbCookie').value = cfg.javdb_cookie || '';
     document.getElementById('cfgJavdbAppEnabled').checked = cfg.javdb_app_enabled === true;
+    document.getElementById('cfgJavdbPrefetchExtras').checked = cfg.javdb_prefetch_extras === true;
     document.getElementById('javdbAppTestResult').textContent =
       cfg.javdb_app_session_saved ? '已保存登录会话。' : '';
     // V1.4.3 FC2 数据源
@@ -3482,15 +3603,18 @@ async function testJavdbApp(clear = false, probe = false, refresh = false) {
       request_timeout: 'App API 请求超时。请检查部署环境的网络或项目代理。',
       client_unavailable: '当前部署缺少内置 JavDB 客户端，请重新构建项目镜像。',
       auth_unavailable: '会话验证失败。请检查网络或重新登录。',
+      session_expired: 'JavDB 已拒绝保存的会话，请填写账号密码和验证码重新登录。',
       session_save_failed: clear ? '清除会话失败。请检查配置目录权限。' : '无法保存会话。请检查配置目录权限。',
     };
     if (data.logged_in && data.zones) {
+      configuredJavdbAppSessionSaved = true;
       const report = [['censored', '有码'], ['uncensored', '无码'], ['fc2', 'FC2']].map(([zone, label]) => {
         const test = data.zones[zone];
         return test?.status === 'ok' ? `${label} ${test.count} 条（${test.elapsed_ms} 毫秒）` : `${label}查询失败`;
       });
       result.textContent = `登录成功。最新列表测试：${report.join('，')}。`;
     } else {
+      if (['login_required', 'session_expired'].includes(data.status)) configuredJavdbAppSessionSaved = false;
       result.textContent = messages[data.status] || '测试未完成，请重试。';
     }
     if ((login && data.logged_in) || (clear && data.status === 'login_required')) {
@@ -3606,6 +3730,7 @@ async function saveSettings(refreshMonitor = true) {
     javdb_flaresolverr_use_proxy: document.getElementById('cfgJavdbFlareProxy').checked,
     javdb_cookie: document.getElementById('cfgJavdbCookie').value.trim(),
     javdb_app_enabled: document.getElementById('cfgJavdbAppEnabled').checked,
+    javdb_prefetch_extras: document.getElementById('cfgJavdbPrefetchExtras').checked,
     // V1.4.3 FC2 数据源
     fc2_flaresolverr_url: document.getElementById('cfgFc2Flare').value.trim(),
     fc2_flaresolverr_use_proxy: document.getElementById('cfgFc2FlareProxy').checked,
@@ -3710,8 +3835,11 @@ async function saveSettings(refreshMonitor = true) {
       configuredLatestSources = payload.latest_sources;
       configuredLatestJavdbLimit = payload.latest_limits.javdb;
       configuredJavdbAppEnabled = payload.javdb_app_enabled;
+      configuredJavdbPrefetchExtras = payload.javdb_prefetch_extras;
       configuredLatestJavdbMixed = payload.javdb_latest_mixed;
+      setLazyDetailSources(payload);
       if ((latestSourcesChanged || latestJavdbSettingsChanged || latestAppPreferenceChanged) && isHomeLatest && payload.show_latest) loadLatest();
+      else if (currentResults.length) ensurePageDetails(currentPage);
       msg.style.color = 'var(--green)';
       msg.textContent = '✓ 设置已保存';
       setTimeout(() => { msg.textContent = ''; }, 3000);
@@ -3826,7 +3954,7 @@ function mergeLatestBatch(items) {
       // 补充缺失字段（不覆盖已有）
       for (const k of ['cover', 'title', 'release_date', 'duration', 'director',
                         'studio', 'label', 'series', 'score', 'score_count', 'javdb_zone', 'javdb_updated_at',
-                        'javdb_preview_id', 'javdb_ltx_playable', 'has_ltx_magnet']) {
+                        'javdb_preview_id', 'javdb_preview_status', 'javdb_ltx_playable', 'has_ltx_magnet']) {
         if (!cur[k] && it[k]) cur[k] = it[k];
       }
       for (const k of ['actors', 'tags', 'samples', 'magnets']) {
@@ -3839,11 +3967,15 @@ function mergeLatestBatch(items) {
 
 // 首页最新结果缓存到 sessionStorage，避免返回首页时重新抓取。
 // sessionStorage 在同一标签页内（含整页跳转）保留，关闭标签才清，软 TTL 20 分钟。
-const _LATEST_CACHE_KEY = 'jav_latest_cache_v4';
+const _LATEST_CACHE_KEY = 'jav_latest_cache_v5';
 const _LATEST_CACHE_TTL = 20 * 60 * 1000;
 function saveLatestCache() {
   if (!isHomeLatest) return;
   try {
+    if (javdbAppNeedsLogin() || (javdbLatestState && javdbLatestState.returned < javdbLatestState.requested)) {
+      sessionStorage.removeItem(_LATEST_CACHE_KEY);
+      return;
+    }
     sessionStorage.setItem(_LATEST_CACHE_KEY, JSON.stringify({
       ts: Date.now(), results: currentResults, page: currentPage, sources: configuredLatestSources,
       javdbLimit: configuredLatestJavdbLimit,
@@ -3903,6 +4035,7 @@ async function loadLatest() {
   // 新一轮加载：失效旧批次、重置状态
   const token = ++latestLoadToken;
   isHomeLatest = true;
+  javdbLatestState = null;
   resultsGeneration++;
   currentResults = [];
   latestCodeIndex = {};
@@ -3928,6 +4061,7 @@ async function loadLatest() {
       // 本批次已失效（用户已搜索或重新加载）：丢弃
       if (token !== latestLoadToken || !isHomeLatest) return;
       if (data.disabled) return;
+      if (src === 'javdb') javdbLatestState = data.javdb_latest || null;
       if (data.success && data.results && data.results.length) {
         okSources++;
         mergeLatestBatch(data.results);
@@ -3956,10 +4090,11 @@ async function loadLatest() {
       } else {
         // 全部来源返回
         spinner.classList.remove('active');
+        const note = javdbLatestNote();
         if (currentResults.length) {
-          statusText.innerHTML = `🆕 最新片源 · 来自 <strong>${escHtml(srcs)}</strong> · 点击数据源标签可切换 · 点击卡片查看详情`;
+          statusText.innerHTML = `🆕 最新片源 · 来自 <strong>${escHtml(srcs)}</strong>${note}`;
         } else {
-          statusText.innerHTML = `<span style="color:var(--text-dim)">最新片源暂时为空，可能是来源被拦截或需配置代理/FlareSolverr · 可直接搜索</span>`;
+          statusText.innerHTML = `<span style="color:var(--text-dim)">最新片源暂时为空 · 可直接搜索</span>${note}`;
           document.getElementById('results').innerHTML =
             `<div class="empty"><div class="big-icon">🎬</div><h3>暂无最新片源</h3><p>检查代理 / 数据源设置，或直接搜索</p></div>`;
         }
@@ -3973,11 +4108,27 @@ async function loadLatest() {
   saveLatestCache();   // 全部返回后再存一次完整结果
 }
 
+function javdbLatestNote() {
+  if (!javdbLatestState) return '';
+  const {requested, returned, zones} = javdbLatestState;
+  const statuses = Object.values(zones || {}).map(zone => zone.app);
+  const notes = [];
+  if (returned < requested) notes.push(`JavDB 已获取 ${returned}/${requested} 条`);
+  if (statuses.includes('session_expired')) notes.push('JavDB App 会话已失效，请在设置中重新登录');
+  else if (statuses.includes('login_required')) notes.push('JavDB App 尚未登录');
+  if (Object.values(zones || {}).some(zone => zone.web)) notes.push('已尝试网页回退');
+  return notes.length ? ` · ${escHtml(notes.join(' · '))}` : '';
+}
+
 // ══════════════════════════════════════════
 // 启动
 // ══════════════════════════════════════════
 // 启动时读取少量影响浏览行为的运行配置
 let showLatestCfg = true;
+function setLazyDetailSources(cfg) {
+  const fsOn = !!((cfg.javdb_flaresolverr_url || '').trim() || (cfg.fc2_flaresolverr_url || '').trim());
+  lazyDetailSources = fsOn ? ['javdb', 'fc2'] : ['fc2'];
+}
 async function loadRuntimeConfig() {
   try {
     const resp = await fetch(`${API}/api/config`, { cache: 'no-store' });
@@ -3992,11 +4143,12 @@ async function loadRuntimeConfig() {
       : configuredSources;
     configuredLatestJavdbLimit = Number(cfg.latest_limits?.javdb || cfg.latest_per_source) || 40;
     configuredJavdbAppEnabled = cfg.javdb_app_enabled === true;
+    configuredJavdbAppSessionSaved = cfg.javdb_app_session_saved === true;
+    configuredJavdbPrefetchExtras = cfg.javdb_prefetch_extras === true;
     configuredLatestJavdbMixed = cfg.javdb_latest_mixed === true;
     // 慢源（走 FlareSolverr）：配了 FlareSolverr 时，JavDB/FC2 详情改为点开按需补全。
     // FC2 始终需要 FlareSolverr；二者任一配了 FlareSolverr 即视为慢源开启。
-    const fsOn = !!((cfg.javdb_flaresolverr_url || '').trim() || (cfg.fc2_flaresolverr_url || '').trim());
-    lazyDetailSources = fsOn ? ['javdb', 'fc2'] : ['fc2'];
+    setLazyDetailSources(cfg);
   } catch (e) { /* 忽略：用默认值 */ }
 }
 
@@ -4007,7 +4159,7 @@ async function checkVersion() {
   try {
     const resp = await fetch(`${API}/api/version`, { cache: 'no-store' });
     const d = await safeJson(resp);
-      chip.textContent = 'v' + (d.current || '1.4.7.2');
+      chip.textContent = 'v' + (d.current || '1.4.7.3');
     if (d.update_available && d.latest) {
       chip.classList.add('has-update', 'clickable');
       chip.title = `发现新版本 ${d.latest}（当前 v${d.current}）— 点击查看`;

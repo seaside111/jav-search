@@ -109,7 +109,7 @@ def _merge_lists(lists_by_source: list[tuple[str, list[dict]]]) -> list[dict]:
                     ex.setdefault("source_urls", {})[item["source"]] = item.get("url", "")
                 # 补充缺失的标量字段（含 1.4.2 新增的评分人数）
                 for f in ("cover", "title", "release_date", "score", "score_count",
-                           "javdb_zone", "javdb_updated_at", "javdb_preview_id",
+                           "javdb_zone", "javdb_updated_at", "javdb_preview_id", "javdb_preview_status",
                           "duration", "director", "studio", "label", "series"):
                     if not ex.get(f) and item.get(f):
                         ex[f] = item[f]
@@ -264,7 +264,7 @@ _FLARESOLVERR_SOURCES = ("javdb", "fc2")
 
 async def enrich(items: list[dict], proxy: Optional[str] = None,
                  concurrency: int = 10, per_timeout: float = 9.0,
-                 with_status: bool = False) -> list:
+                 with_status: bool = False, app_only: bool = False) -> list:
     """
     按需抓取详情。items 为待补全的条目（需含 url + source），
     返回与输入等长、顺序一致的详情列表（失败/超时项为 None）。
@@ -286,11 +286,13 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
         from ._fsgate import auto_endpoint as _fs_auto
         _cfg = load_config()
         prefer_javdb_app = _cfg.get("javdb_app_enabled") is True
-        flaresolverr_on = bool((_cfg.get("javdb_flaresolverr_url") or "").strip()
+        flaresolverr_on = not app_only and bool((_cfg.get("javdb_flaresolverr_url") or "").strip()
                                or (_cfg.get("fc2_flaresolverr_url") or "").strip()
                                or _fs_auto())
     except Exception:
         pass
+
+    session = load_session() if prefer_javdb_app else None
 
     async def one(item):
         def result(value, status):
@@ -313,9 +315,8 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
             return result(None, "invalid")
         if source == "javdb" and prefer_javdb_app:
             app_detail = None
-            session = load_session()
             if session:
-                app_cache_key = f"javdb-app:v2:{session.cache_key}:{url}"
+                app_cache_key = f"javdb-app:v3:{session.cache_key}:{url}"
                 app_detail = _detailcache.get(app_cache_key)
                 if not identity_ok(app_detail):
                     async with sem:
@@ -328,6 +329,8 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
                     app_detail = {**web_detail, **{key: value for key, value in app_detail.items()
                                                   if value or not web_detail.get(key)}}
                 return result(app_detail, "ok")
+        if app_only:
+            return result(None, "app_unavailable")
         if source == "javdb" and (num := fc2_number(item.get("code", ""))):
             source, mod, url = "fc2", fc2, f"{fc2.FC2_BASE}/articles/{num}"
         # 缓存命中即直接返回——前台预抓/点开详情/刮削回源共用这份缓存，
@@ -380,6 +383,7 @@ async def get_latest(
     sources: list[str] = None,
     per_source: int = 40,
     limits: dict = None,
+    javdb_diagnostics: dict | None = None,
 ) -> list[dict]:
     """
     抓取各数据源首页最新片源，合并返回（用于首页展示）。
@@ -399,7 +403,8 @@ async def get_latest(
         timeout = _PER_SOURCE_TIMEOUT_LATEST
         if src in ("javdb", "fc2") and javdb.app_enabled():
             timeout += LATEST_APP_TIMEOUT
-        tasks.append(_run_source(src, mod.get_latest(proxy, lim), timeout))
+        options = {"diagnostics": javdb_diagnostics} if src == "javdb" and javdb_diagnostics is not None else {}
+        tasks.append(_run_source(src, mod.get_latest(proxy, lim, **options), timeout))
         labels.append(src)
 
     paired = await asyncio.gather(*tasks, return_exceptions=True)

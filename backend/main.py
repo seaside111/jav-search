@@ -39,14 +39,15 @@ import library
 import actor_scraper
 import auth
 import logging
-from javdb_app import check_app_api, clear_session, fetch_preview, load_session, login_and_test, probe_app_api, request_login_challenge
+from javdb_app import check_app_api, check_preview, clear_session, load_session, login_and_test, probe_app_api, request_login_challenge
+from javdb_preview import serve_resource, start_playback
 
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.2"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.2"
+    _IMAGE_VERSION = "1.4.7.3"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.3"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -208,6 +209,7 @@ class DetailItem(BaseModel):
 
 class DetailsRequest(BaseModel):
     items: list[DetailItem]        # 需补全详情的条目（前台当前页 + 预取下一页）
+    app_only: bool = False
 
 
 class ResolveDetailRequest(BaseModel):
@@ -611,7 +613,7 @@ def _img_referer_candidates(url: str) -> list[str]:
     return cands
 
 
-async def fetch_image_cached(url: str) -> Optional[tuple[bytes, str]]:
+async def fetch_image_cached(url: str, *, proxy_only: bool = False) -> Optional[tuple[bytes, str]]:
     """取图片：内存缓存 → 磁盘缓存 → 上游抓取（多 Referer + 代理/直连兜底），命中即回填两级缓存。
     返回 (bytes, content-type)；彻底失败返回 None。
 
@@ -641,7 +643,7 @@ async def fetch_image_cached(url: str) -> Optional[tuple[bytes, str]]:
     }
     referers = _img_referer_candidates(url)
     # 先用配置代理，再直连兜底（部分 CDN 直连可达、代理反而失败）
-    proxy_opts = [proxy, None] if proxy else [None]
+    proxy_opts = [proxy, None] if proxy and not proxy_only else [proxy]
 
     # 并发上限 + 单次较短超时：失败快速放行让浏览器自然重试，避免请求堆积拖死整页
     async with _img_semaphore:
@@ -674,7 +676,7 @@ async def fetch_image_cached(url: str) -> Optional[tuple[bytes, str]]:
 
 
 @app.get("/api/img")
-async def api_img_proxy(url: str = Query(..., description="原始图片 URL")):
+async def api_img_proxy(url: str = Query(..., description="原始图片 URL"), proxy_only: bool = False):
     """
     图片代理 — 带正确 Referer 抓取封面绕过防盗链，再转发给浏览器。
     V1.3：多 Referer 候选 + 代理/直连兜底，兼容 JavBus 镜像、CDN、不同地区。
@@ -682,7 +684,7 @@ async def api_img_proxy(url: str = Query(..., description="原始图片 URL")):
     if not url or not url.startswith("http"):
         raise HTTPException(status_code=400, detail="无效的图片地址")
 
-    got = await fetch_image_cached(url)
+    got = await fetch_image_cached(url, proxy_only=True) if proxy_only else await fetch_image_cached(url)
     if got:
         return Response(content=got[0], media_type=got[1],
                         headers={"Cache-Control": "public, max-age=86400"})
@@ -743,7 +745,8 @@ async def api_details(req: DetailsRequest):
     config = load_config()
     proxy = config.get("proxy") or None
     try:
-        results = await enrich(items, proxy=proxy)
+        options = {"app_only": True, "concurrency": 3} if req.app_only else {}
+        results = await enrich(items, proxy=proxy, **options)
         return {"success": True, "results": results}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"详情抓取失败: {str(e)}")
@@ -816,10 +819,13 @@ async def api_latest(source: str = Query(None, description="只抓单个来源�
         sources = all_sources
 
     try:
+        javdb_diagnostics = {} if "javdb" in sources else None
+        options = {"javdb_diagnostics": javdb_diagnostics} if javdb_diagnostics is not None else {}
         results = await get_latest(proxy=proxy, sources=sources,
-                                   per_source=per_source, limits=limits)
+                                   per_source=per_source, limits=limits, **options)
         return {"success": True, "source": source or "", "sources": all_sources,
-                "total": len(results), "results": results}
+                "total": len(results), "results": results,
+                **({"javdb_latest": javdb_diagnostics} if javdb_diagnostics else {})}
     except Exception as e:
         # 首页最新失败不应阻塞使用，返回空列表 + 错误信息
         return {"success": False, "source": source or "", "results": [], "detail": str(e)}
@@ -852,8 +858,17 @@ def api_javdb_app_probe():
 
 @app.get("/api/javdb/app/preview/{movie_id}")
 def api_javdb_app_preview(movie_id: str):
-    url = fetch_preview(movie_id) if javdb_scraper.app_enabled() else ""
-    return JSONResponse({"url": url}, status_code=200 if url else 404, headers={"Cache-Control": "no-store"})
+    result = check_preview(movie_id) if javdb_scraper.app_enabled() else {"status": "disabled"}
+    if result["status"] == "available":
+        url = start_playback(result["url"], load_config().get("proxy") or None)
+        result = {"status": "available", "url": url}
+    return JSONResponse(result, status_code=200 if result["status"] == "available" else 404,
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/javdb/app/preview-media/{handle}/{name}", include_in_schema=False)
+async def api_javdb_preview_media(handle: str, name: str, request: Request):
+    return await serve_resource(handle, name, request.headers.get("range", ""))
 
 
 class JavdbAppLoginRequest(BaseModel):

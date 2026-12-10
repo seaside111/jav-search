@@ -18,6 +18,7 @@ import re
 import asyncio
 from contextlib import AsyncExitStack
 from itertools import zip_longest
+from time import monotonic
 from typing import Optional
 from urllib.parse import urlsplit
 import httpx
@@ -196,6 +197,7 @@ def _app_row(movie: dict, zone: str = "") -> Optional[dict]:
         "javdb_updated_at": _app_text(movie.get("updated_at"))[:10],
         "javdb_zone": zone or javdb_app.movie_zone(movie) or movie.get("_verified_zone", ""),
         "javdb_preview_id": movie_id if movie.get("has_preview_video") is True else "",
+        "javdb_preview_status": "available" if movie.get("has_preview_video") is True else "",
         "javdb_ltx_playable": (movie.get("can_play") is True and isinstance(crack_model, dict)
                                and _app_text(crack_model.get("key")).lower() == "ltx"),
         "has_magnet": str(movie.get("magnets_count", "")).isdigit() and int(movie["magnets_count"]) > 0,
@@ -252,6 +254,12 @@ async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dic
         return None
 
     duration = movie.get("duration")
+    preview_url = movie.get("preview_video_url")
+    if javdb_app.valid_preview_url(preview_url):
+        row["javdb_preview_id"] = movie_id
+        row["javdb_preview_status"] = "available"
+    elif row["javdb_preview_status"] != "available":
+        row["javdb_preview_status"] = "unavailable" if preview_url else "missing"
     actor_rows = [{"name": _app_text(item.get("name")), "avatar": _app_image(item.get("avatar_url"))}
                   for item in (actors or []) if isinstance(item, dict) and _app_text(item.get("name"))]
     if actors and not actor_rows:
@@ -501,11 +509,12 @@ def _parse_list(html: str) -> list[dict]:
 
 
 async def _fetch_list_only(list_url_builder, proxy, max_results, max_pages=20,
-                           priority=PRIO_LATEST, with_status=False, reuse_connection=False):
+                           priority=PRIO_LATEST, with_status=False, reuse_connection=False,
+                           deadline=None):
     opts = _runtime_options()
     # 走 FlareSolverr 时每页都很慢（浏览器渲染+过盾），只抓 1 页（约 28-40 条，足够首页/首屏），
     # 避免多页累加超过单源超时被整体丢弃；直连（增强 httpx）则保持原页数上限。
-    if opts.get("flaresolverr_url"):
+    if opts.get("flaresolverr_url") and deadline is None:
         max_pages = 1
     all_items, seen = [], set()
     result_status = "ok"
@@ -518,7 +527,15 @@ async def _fetch_list_only(list_url_builder, proxy, max_results, max_pages=20,
                 fetch_options["direct_client"] = await stack.enter_async_context(_direct_client(proxy, cookies))
         for page in range(1, max_pages + 1):
             page_url = list_url_builder(page)
-            html, status, err = await _fetch_html(page_url, proxy, opts, priority=priority, **fetch_options)
+            remaining = deadline - monotonic() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                break
+            fetch = _fetch_html(page_url, proxy, opts, priority=priority, **fetch_options)
+            try:
+                html, status, err = await asyncio.wait_for(fetch, timeout=remaining)
+            except asyncio.TimeoutError:
+                result_status = "partial" if all_items else "error"
+                break
             if err:
                 print(f"[JavDB] list page{page} 失败: {err} (HTTP {status}) {page_url}")
                 result_status = ("partial" if all_items else
@@ -583,22 +600,33 @@ async def search_list_status(query: str, mode: str, proxy: Optional[str] = None,
 # ──────────────────────────────────────────────
 # 首页最新片源
 # ──────────────────────────────────────────────
-async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list[dict]:
+async def get_latest(proxy: Optional[str] = None, max_results: int = 40, *, diagnostics: dict | None = None) -> list[dict]:
     if max_results <= 0:
         return []
     prefer_app = app_enabled()
-    if max_results == 1 or not _runtime_options().get("latest_mixed"):
-        return await _latest_for_zone("censored", proxy, max_results, prefer_app)
+    mixed = max_results > 1 and _runtime_options().get("latest_mixed")
+    zones = ("censored", "uncensored") if mixed else ("censored",)
+    per_zone = {zone: {"app": "unavailable" if prefer_app else "disabled"} for zone in zones}
+
+    async def load(zone, limit):
+        diagnostic = {"diagnostics": per_zone[zone]} if diagnostics is not None else {}
+        return await _latest_for_zone(zone, proxy, limit, prefer_app, **diagnostic)
+
+    if not mixed:
+        rows = await load("censored", max_results)
+        if diagnostics is not None:
+            diagnostics.update(requested=max_results, returned=len(rows), zones=per_zone)
+        return rows
 
     # Keep one page available from each zone when the other zone is unavailable.
     first_page = min(max_results, 40)
     coded, uncoded = await asyncio.gather(
         asyncio.wait_for(
-            _latest_for_zone("censored", proxy, max(first_page, (max_results + 1) // 2), prefer_app),
+            load("censored", max(first_page, (max_results + 1) // 2)),
             timeout=_MIXED_ZONE_TIMEOUT,
         ),
         asyncio.wait_for(
-            _latest_for_zone("uncensored", proxy, max(first_page, max_results // 2), prefer_app),
+            load("uncensored", max(first_page, max_results // 2)),
             timeout=_MIXED_ZONE_TIMEOUT,
         ),
         return_exceptions=True,
@@ -611,6 +639,8 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list
                 key = _app_code_key(row.get("code", "")) or row["url"]
                 mixed.setdefault(key, row)
     rows = list(mixed.values())[:max_results]
+    if diagnostics is not None:
+        diagnostics.update(requested=max_results, returned=len(rows), zones=per_zone)
     # Use update dates only when both sets share that ordering information.
     if rows and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", row.get("javdb_updated_at") or "") for row in rows):
         rows.sort(key=lambda row: row["javdb_updated_at"], reverse=True)
@@ -618,16 +648,20 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list
 
 
 async def _latest_for_zone(zone: str, proxy: Optional[str], max_results: int,
-                           prefer_app: bool) -> list[dict]:
-    app_rows = await fetch_app_latest(zone, max_results) if prefer_app else []
+                           prefer_app: bool, *, diagnostics: dict | None = None) -> list[dict]:
+    app_args = {"diagnostics": diagnostics} if diagnostics is not None else {}
+    app_rows = await fetch_app_latest(zone, max_results, **app_args) if prefer_app else []
     if len(app_rows) >= max_results:
         return app_rows
     pages = max(3, min(max_results // 28 + 2, 8))
+    deadline = monotonic() + (_MIXED_ZONE_TIMEOUT - javdb_app.LATEST_APP_TIMEOUT - 2)
+    if diagnostics is not None:
+        diagnostics["web"] = True
 
     def build(page):
         return f"{JAVDB_BASE}/{zone}?sort_type=0" + ("" if page == 1 else f"&page={page}")
     items = await _fetch_list_only(build, proxy, max_results, max_pages=pages,
-                                   priority=PRIO_LATEST, reuse_connection=True)
+                                   priority=PRIO_LATEST, reuse_connection=True, deadline=deadline)
     if items:
         for item in items:
             item["javdb_zone"] = zone
@@ -635,12 +669,18 @@ async def _latest_for_zone(zone: str, proxy: Optional[str], max_results: int,
         # 常规首页仍可作为有码列表失败时的最后回退，分区由条目本身决定。
         items = await _fetch_list_only(
             lambda p: JAVDB_BASE + ("" if p == 1 else f"/?page={p}"),
-            proxy, max_results, max_pages=pages, priority=PRIO_LATEST, reuse_connection=True)
-    return items if len(items) >= len(app_rows) else app_rows
+            proxy, max_results, max_pages=pages, priority=PRIO_LATEST, reuse_connection=True, deadline=deadline)
+    if not app_rows:
+        return items
+    combined = {_app_code_key(row["code"]) or row["url"]: row for row in app_rows}
+    for row in items:
+        combined.setdefault(_app_code_key(row.get("code", "")) or row.get("url", ""), row)
+    return list(combined.values())[:max_results]
 
 
-async def fetch_app_latest(zone: str, max_results: int) -> list[dict]:
-    movies = await asyncio.to_thread(javdb_app.fetch_latest, max_results, zone=zone)
+async def fetch_app_latest(zone: str, max_results: int, *, diagnostics: dict | None = None) -> list[dict]:
+    kwargs = {"diagnostics": diagnostics} if diagnostics is not None else {}
+    movies = await asyncio.to_thread(javdb_app.fetch_latest, max_results, zone=zone, **kwargs)
     rows = {}
     for movie in movies:
         if row := _app_row(movie, zone):
@@ -807,8 +847,10 @@ def _parse_detail(html: str, url: str) -> Optional[dict]:
             "date": date,
             "hd": any("高清" in t or "HD" in t.upper() for t in tag_texts),
             "subtitle": any("字幕" in t for t in tag_texts),
+            "is_ltx": any(_LTX_MAGNET_NAME.search(t) for t in [name, *tag_texts]),
         })
     info["magnets"] = magnets
+    info["has_ltx_magnet"] = any(magnet["is_ltx"] for magnet in magnets)
 
     # 简介（JavDB 多数无简介，保留兜底）
     desc_tag = soup.select_one("div.movie-summary p") or soup.select_one("div.summary p")

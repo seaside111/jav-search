@@ -172,14 +172,22 @@ def _collect_movies(fetch_page, max_results: int, deadline: float) -> list[dict]
     return list(movies.values())
 
 
-def fetch_latest(max_results: int, *, zone: str = "censored") -> list[dict]:
+def fetch_latest(max_results: int, *, zone: str = "censored", diagnostics: dict | None = None) -> list[dict]:
     session = load_session()
     if not session or max_results <= 0:
+        if diagnostics is not None:
+            diagnostics["app"] = "login_required" if not session else "unavailable"
         return []
-    return _collect_movies(
-        lambda page, limit, remaining: _browse_recent(session, page, limit, remaining, zone=zone),
-        max_results, perf_counter() + LATEST_APP_TIMEOUT,
-    )
+
+    def fetch_page(page, limit, remaining):
+        result = _browse_recent(session, page, limit, remaining, zone=zone)
+        if diagnostics is not None:
+            status = result.get("status")
+            diagnostics["app"] = ("ready" if status == "ok" else
+                                  "session_expired" if status == "auth_required" else "unavailable")
+        return result
+
+    return _collect_movies(fetch_page, max_results, perf_counter() + LATEST_APP_TIMEOUT)
 
 
 def fetch_search(query: str, max_results: int, *, zone: str = "all") -> list[dict]:
@@ -219,12 +227,7 @@ def fetch_detail(session: Session, movie_id: str) -> dict:
     return movie if isinstance(movie, dict) else {}
 
 
-def fetch_preview(movie_id: str) -> str:
-    session = load_session()
-    if not session or not re.fullmatch(r"[a-zA-Z0-9]{1,32}", movie_id):
-        return ""
-    result = _request("preview", session, movie_id=movie_id, timeout=LATEST_APP_TIMEOUT)
-    url = result.get("url")
+def valid_preview_url(url) -> str:
     if not isinstance(url, str):
         return ""
     try:
@@ -235,6 +238,23 @@ def fetch_preview(movie_id: str) -> str:
             and re.fullmatch(r"/api/v1/movies/ttm3u8/preview/[0-9]+/[0-9]+/[0-9]+p\.m3u8", parts.path)):
         return url
     return ""
+
+
+def check_preview(movie_id: str) -> dict:
+    if not re.fullmatch(r"[a-zA-Z0-9]{1,32}", movie_id):
+        return {"status": "invalid"}
+    session = load_session()
+    if not session:
+        return {"status": "login_required"}
+    result = _request("preview", session, movie_id=movie_id, timeout=LATEST_APP_TIMEOUT)
+    if result.get("status") == "auth_required":
+        return {"status": "session_expired"}
+    if result.get("status") != "ok":
+        return {"status": "unavailable"}
+    raw = result.get("url")
+    if url := valid_preview_url(raw):
+        return {"status": "available", "url": url}
+    return {"status": "unavailable" if raw else "missing"}
 
 
 def _test_lists(session: Session) -> dict:
@@ -335,7 +355,7 @@ def check_app_api() -> dict:
     status = _request("check", session).get("status")
     if status != "ok":
         return {
-            "status": "client_unavailable" if status == "client_unavailable" else "auth_unavailable",
+            "status": {"client_unavailable": "client_unavailable", "auth_required": "session_expired"}.get(status, "auth_unavailable"),
             "logged_in": False,
         }
     return _test_lists(session)
