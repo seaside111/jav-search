@@ -70,6 +70,36 @@ def _exact_code_rows(rows: list[dict], query: str) -> list[dict]:
             if _normalize_code(row.get("code", "")) == wanted]
 
 
+def _merge_detail_collections(target: dict, supplemental: dict) -> None:
+    for field in ("tags", "samples"):
+        if supplemental.get(field):
+            target[field] = list(dict.fromkeys([*(target.get(field) or []), *supplemental[field]]))
+
+    if supplemental.get("actors"):
+        actors = {}
+        for actor in [*(target.get("actors") or []), *supplemental["actors"]]:
+            name = actor.get("name", "") if isinstance(actor, dict) else ""
+            if not isinstance(name, str) or not (key := name.strip().casefold()):
+                continue
+            previous = actors.setdefault(key, actor)
+            if actor.get("avatar") and not previous.get("avatar"):
+                actors[key] = {**previous, "avatar": actor["avatar"]}
+        target["actors"] = list(actors.values())
+
+    if supplemental.get("magnets"):
+        magnets = {}
+        for magnet in [*(target.get("magnets") or []), *supplemental["magnets"]]:
+            link = magnet.get("link") if isinstance(magnet, dict) else None
+            if not isinstance(link, str) or not link:
+                continue
+            match = re.search(r"btih:([a-z0-9]+)", link, re.IGNORECASE)
+            key = (match.group(1) if match else link).lower()
+            previous = magnets.setdefault(key, magnet)
+            if magnet.get("is_ltx") and not previous.get("is_ltx"):
+                magnets[key] = {**previous, "is_ltx": True}
+        target["magnets"] = list(magnets.values())
+
+
 def _merge_lists(lists_by_source: list[tuple[str, list[dict]]]) -> list[dict]:
     """
     多来源列表按番号合并去重。保留优先级高的来源为主条目，
@@ -93,7 +123,7 @@ def _merge_lists(lists_by_source: list[tuple[str, list[dict]]]) -> list[dict]:
                 candidate = _cover_candidate(item)
                 merged[key]["cover_candidates"] = [candidate] if candidate else []
                 # 记录各来源各自的详情页 URL（供合并卡按需补抓非主来源的样品图/磁力）
-                merged[key]["source_urls"] = {item.get("source", ""): item.get("url", "")}
+                merged[key]["source_urls"] = {}
                 order.append(key)
             else:
                 ex = merged[key]
@@ -105,22 +135,25 @@ def _merge_lists(lists_by_source: list[tuple[str, list[dict]]]) -> list[dict]:
                 for source in item.get("sources") or [item.get("source", "")]:
                     if source and source not in ex["sources"]:
                         ex["sources"].append(source)
-                if item.get("source"):
-                    ex.setdefault("source_urls", {})[item["source"]] = item.get("url", "")
                 # 补充缺失的标量字段（含 1.4.2 新增的评分人数）
                 for f in ("cover", "title", "release_date", "score", "score_count",
                            "javdb_zone", "javdb_updated_at", "javdb_preview_id", "javdb_preview_status",
-                          "duration", "director", "studio", "label", "series"):
+                          "duration", "director", "studio", "label", "series", "description"):
                     if not ex.get(f) and item.get(f):
                         ex[f] = item[f]
                 # 列表级磁力角标：任一来源有磁力即标记（JavDB 才提供）
                 for flag in ("has_magnet", "javdb_ltx_playable", "has_ltx_magnet"):
                     if item.get(flag):
                         ex[flag] = True
-                # 补充缺失的列表型字段（演员/标签/样品图/磁力）
-                for f in ("actors", "tags", "samples", "magnets"):
-                    if not ex.get(f) and item.get(f):
-                        ex[f] = item[f]
+                _merge_detail_collections(ex, item)
+
+            urls = merged[key]["source_urls"]
+            candidates = {**(item.get("source_urls") or {})}
+            if item.get("source") and item.get("url"):
+                candidates[item["source"]] = item["url"]
+            for source, url in candidates.items():
+                if url and not urls.get(source):
+                    urls[source] = url
 
     return [merged[k] for k in order]
 
@@ -384,6 +417,7 @@ async def get_latest(
     per_source: int = 40,
     limits: dict = None,
     javdb_diagnostics: dict | None = None,
+    fc2_diagnostics: dict | None = None,
 ) -> list[dict]:
     """
     抓取各数据源首页最新片源，合并返回（用于首页展示）。
@@ -403,7 +437,8 @@ async def get_latest(
         timeout = _PER_SOURCE_TIMEOUT_LATEST
         if src in ("javdb", "fc2") and javdb.app_enabled():
             timeout += LATEST_APP_TIMEOUT
-        options = {"diagnostics": javdb_diagnostics} if src == "javdb" and javdb_diagnostics is not None else {}
+        diagnostics = {"javdb": javdb_diagnostics, "fc2": fc2_diagnostics}.get(src)
+        options = {"diagnostics": diagnostics} if diagnostics is not None else {}
         tasks.append(_run_source(src, mod.get_latest(proxy, lim, **options), timeout))
         labels.append(src)
 

@@ -26,10 +26,11 @@ from ._fsgate import (flaresolverr_request as _fs_request, discover_auto as _fs_
 FC2_BASE = "https://fc2ppvdb.com"
 SOURCE = "FC2"
 
-# FC2 首页最新「条数」硬上限。实测 sukebei 每页去重后约 64-70 个唯一番号，
-# fetch_fc2_latest 支持按需翻页，两页即可稳定覆盖 100。封顶 100 保证始终走 sukebei 快路，
-# 不会因数值过大被迫回退慢的 fc2ppvdb（过盾易超时→首页空）。前端输入也按此值收口。
+# The existing sources and authenticated App pagination have separate limits.
 FC2_LATEST_MAX = 100
+FC2_APP_LATEST_MAX = 200
+_EXTENDED_APP_TIMEOUT = 8.0
+_APP_SUPPLEMENT_TIMEOUT = 8.0
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -682,28 +683,7 @@ async def _fetch_fc2ppvdb_latest(proxy: Optional[str], pool: int) -> list[dict]:
     return items
 
 
-async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list[dict]:
-    """FC2 首页优先使用已登录的 JavDB App API，现有来源补足缺口。
-
-    数据源短板：fc2ppvdb 的新着列表封顶在某个号（实测只到 4894253）、够不到市面最新。
-    sukebei 种子站按 id 倒序＝最新、**直连不过盾、最快**，能拿到 fc2ppvdb 够不到的新号。
-
-    策略：① 先抓 sukebei（快）；够 max_results 就直接用，**完全跳过慢的 fc2ppvdb 首页**，
-    既新又快。② sukebei 不够 / 关闭 / 失败时，再抓 fc2ppvdb 首页补足（字段更全）。
-    两路按番号去重后统一编号降序、截取最新 max_results。sukebei 卡的标题/封面较朴素
-    （种子标题 + fourhoi 封面），完整信息在点开详情时由 fc2ppvdb/MissAV 按需补全。"""
-    # 硬上限 FC2_LATEST_MAX（=100）：实测 sukebei 每页去重后约 64-70 个唯一番号，
-    # fetch_fc2_latest 已支持按需翻页，两页即可稳定覆盖 100。封顶后始终走 sukebei 快路、
-    # 不会被迫回退慢的 fc2ppvdb（过盾易超时→首页空）。设置里数值再大也按 100 处理，
-    # 防止用户改大导致抓取不正常。
-    max_results = max(1, min(int(max_results or 40), FC2_LATEST_MAX))
-    app_items = await javdb.fetch_app_latest("fc2", max_results) if javdb.app_enabled() else []
-    if len(app_items) >= max_results:
-        return _sort_by_number_desc(app_items)[:max_results]
-    # sukebei 已按 id 倒序（最新在前），取 max_results 个即可（多页累积）；
-    # 不再放大 pool，保证小数量(如默认 60)仍是单页、最快。
-    pool = max_results
-
+async def _legacy_latest(proxy: Optional[str], pool: int, app_codes: set[str], needed: int) -> list[dict]:
     sukebei_items = []
     if _sukebei_enabled():
         try:
@@ -714,22 +694,52 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40) -> list
             sukebei_items = []
 
     # sukebei 已够量 → 不再碰慢的 fc2ppvdb 首页，直接排序返回（最新且最快）
-    if len(sukebei_items) >= max_results:
+    if len(sukebei_items) >= pool or sum(row.get("code") not in app_codes for row in sukebei_items) >= needed:
         items = sukebei_items
     else:
         # 不够（或未启用/失败）：抓 fc2ppvdb 首页补全，rich 为主、sukebei 补新号
         rich = await _fetch_fc2ppvdb_latest(proxy, pool)
         items = _merge_latest(rich, sukebei_items)
 
-    # 编号降序后截取最新 max_results：让真正最新的番号排在最前（详见 _sort_by_number_desc）
-    if app_items:
-        app_codes = {item["code"] for item in app_items}
-        items = [item for item in items if item.get("code") not in app_codes]
-    items = _sort_by_number_desc(items)[:max_results - len(app_items)]
+    items = _sort_by_number_desc([item for item in items if item.get("code") not in app_codes])[:needed]
     items = await _enrich_list_missav(items, proxy)   # 缺标题的卡内联补全（sukebei 卡有标题→跳过，快）
     _apply_cached_missav(items)                        # 已预热的卡升级成干净标题/封面（零网络）
     _schedule_prewarm(items, proxy)                    # 后台慢慢抓 MissAV(含样品图)入缓存
-    return _sort_by_number_desc(_merge_latest(app_items, items))
+    return items
+
+
+async def get_latest(proxy: Optional[str] = None, max_results: int = 40, *, diagnostics: dict | None = None) -> list[dict]:
+    """Prefer App rows. Legacy providers still fetch no more than 100 candidates."""
+    prefer_app = javdb.app_enabled()
+    cap = FC2_APP_LATEST_MAX if prefer_app else FC2_LATEST_MAX
+    requested = max(1, min(int(max_results or 40), cap))
+    app_items = []
+    if diagnostics is not None:
+        diagnostics.update(requested=requested, returned=0, app="unavailable" if prefer_app else "disabled", legacy=False)
+    if prefer_app:
+        options = {"diagnostics": diagnostics} if diagnostics is not None else {}
+        if requested > FC2_LATEST_MAX:
+            options["timeout"] = _EXTENDED_APP_TIMEOUT
+        app_items = await javdb.fetch_app_latest("fc2", requested, **options)
+
+    fallback = len(app_items) < requested
+    legacy_items = []
+    if fallback:
+        pool = min(requested, FC2_LATEST_MAX)
+        app_codes = {item["code"] for item in app_items}
+        needed = requested - len(app_items) if app_items else pool
+        supplement = _legacy_latest(proxy, pool, app_codes, min(needed, pool))
+        try:
+            legacy_items = await asyncio.wait_for(supplement, timeout=_APP_SUPPLEMENT_TIMEOUT if app_items else None)
+        except Exception as exc:
+            if not app_items:
+                raise
+            print(f"[FC2] 旧来源补充失败，保留 App 列表: {type(exc).__name__}")
+
+    rows = _sort_by_number_desc(_merge_latest(app_items, legacy_items))[:requested]
+    if diagnostics is not None:
+        diagnostics.update(returned=len(rows), legacy=fallback)
+    return rows
 
 
 # ──────────────────────────────────────────────

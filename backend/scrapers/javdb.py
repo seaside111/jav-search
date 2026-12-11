@@ -678,8 +678,11 @@ async def _latest_for_zone(zone: str, proxy: Optional[str], max_results: int,
     return list(combined.values())[:max_results]
 
 
-async def fetch_app_latest(zone: str, max_results: int, *, diagnostics: dict | None = None) -> list[dict]:
+async def fetch_app_latest(zone: str, max_results: int, *, diagnostics: dict | None = None,
+                           timeout: float = javdb_app.LATEST_APP_TIMEOUT) -> list[dict]:
     kwargs = {"diagnostics": diagnostics} if diagnostics is not None else {}
+    if timeout != javdb_app.LATEST_APP_TIMEOUT:
+        kwargs["timeout"] = timeout
     movies = await asyncio.to_thread(javdb_app.fetch_latest, max_results, zone=zone, **kwargs)
     rows = {}
     for movie in movies:

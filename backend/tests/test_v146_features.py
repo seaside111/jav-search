@@ -316,7 +316,7 @@ class JavDbFlareSolverrTests(unittest.TestCase):
         self.assertIn("/api/details/resolve", html)
         self.assertIn("sources.push('javbus')", html)
         self.assertIn("sources.push('jav321')", html)
-        self.assertIn("source === 'jav321' && m.samples && m.samples.length", html)
+        self.assertIn("(!m.samples || !m.samples.length) && !state.jav321", html)
         self.assertNotIn("return ['javdb'].filter", html)
         self.assertNotIn("m._javdb_extra_loaded = true", html)
         self.assertNotIn("idxs.forEach(i => { if (currentResults[i]) currentResults[i].detail_loaded = true; })", html)

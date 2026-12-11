@@ -367,6 +367,48 @@ class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
         legacy.assert_not_awaited()
 
     @patch.object(javdb, "app_enabled", return_value=True)
+    @patch.object(javdb_app, "load_session", return_value=SESSION)
+    @patch.object(javdb_app, "_browse_recent")
+    @patch.object(fc2, "_legacy_latest", new_callable=AsyncMock)
+    async def test_fc2_homepage_collects_200_rows_in_five_app_pages(self, legacy, browse, _session, _enabled):
+        import main
+
+        def page(_session, index, limit, _timeout, *, zone):
+            return {"status": "ok", "movies": [
+                {**MOVIE, "id": f"{zone}{n}", "number": f"FC2-{5000000 + n}"}
+                for n in range((index - 1) * limit, index * limit)
+            ]}
+
+        browse.side_effect = page
+        config = {"latest_sources": ["fc2"], "latest_limits": {"fc2": 250}}
+        with patch.object(main, "load_config", return_value=config):
+            response = await main.api_latest("fc2")
+        self.assertTrue(response["success"])
+        rows = response["results"]
+        self.assertEqual(len(rows), 200)
+        self.assertEqual(len({row["code"] for row in rows}), 200)
+        self.assertEqual([(c.args[1:3], c.kwargs["zone"]) for c in browse.call_args_list],
+                         [((i, 40), "fc2") for i in range(1, 6)])
+        self.assertEqual(response["fc2_latest"], {"requested": 200, "returned": 200, "app": "ready", "legacy": False})
+        legacy.assert_not_awaited()
+
+    @patch.object(javdb, "app_enabled")
+    @patch.object(javdb_app, "load_session", return_value=SESSION)
+    @patch.object(javdb_app, "_browse_recent", return_value={"status": "auth_required"})
+    @patch.object(fc2, "_legacy_latest", new_callable=AsyncMock)
+    async def test_fc2_legacy_stays_at_100_with_api_disabled_or_expired(self, legacy, browse, _session, enabled):
+        legacy.return_value = [{"code": f"FC2-PPV-{5000000 + i}"} for i in range(100)]
+        for app_on, status, requested in [(False, "disabled", 100), (True, "session_expired", 200)]:
+            with self.subTest(app=status):
+                enabled.return_value = app_on
+                diagnostics = {}
+                rows = await fc2.get_latest(max_results=200, diagnostics=diagnostics)
+                self.assertEqual(len(rows), 100)
+                self.assertEqual(diagnostics, {"requested": requested, "returned": 100, "app": status, "legacy": True})
+                legacy.assert_awaited_with(None, 100, set(), 100)
+        browse.assert_called_once()
+
+    @patch.object(javdb, "app_enabled", return_value=True)
     @patch.object(javdb_app, "fetch_latest")
     @patch.object(fc2, "_sukebei_enabled", return_value=True)
     @patch.object(fc2._sukebei, "fetch_fc2_latest", new_callable=AsyncMock)
@@ -401,3 +443,24 @@ class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["javdb_preview_id"], "Example1")
         self.assertTrue(rows[0]["has_ltx_magnet"])
         self.assertEqual(rows[0]["sources"], ["JavBus", "FC2", "JavDB"])
+
+    def test_multisource_merge_keeps_metadata_from_partially_populated_sources(self):
+        link = "magnet:?xt=urn:btih:" + "a" * 40
+        primary = {"code": "TEST-001", "title": "Primary", "source": "JavBus", "url": "https://example.test/bus",
+                   "actors": [{"name": "Actor One"}], "tags": ["first"], "samples": ["one"],
+                   "magnets": [{"link": link, "name": "Primary magnet"}]}
+        dmm = {"code": "TEST001", "source": "DMM/FANZA", "url": "https://example.test/dmm",
+               "description": "DMM description", "tags": ["first", "second"], "samples": ["two"],
+               "actors": [{"name": "actor one", "avatar": "portrait"}, {"name": "Actor Two"}]}
+        javdb = {"code": "TEST 001", "source": "JavDB", "url": "https://example.test/javdb",
+                 "magnets": [{"link": link + "&tr=tracker", "is_ltx": True}],
+                 "sources": ["JavDB", "AVSOX"], "source_urls": {"AVSOX": "https://example.test/avsox"}}
+        row, = _merge_lists([("dmm", [dmm]), ("javdb", [javdb]), ("javbus", [primary])])
+        self.assertEqual(row["title"], "Primary")
+        self.assertEqual(row["description"], "DMM description")
+        self.assertEqual(row["actors"], [{"name": "Actor One", "avatar": "portrait"}, {"name": "Actor Two"}])
+        self.assertEqual(row["tags"], ["first", "second"])
+        self.assertEqual(row["samples"], ["one", "two"])
+        self.assertEqual(row["magnets"], [{**primary["magnets"][0], "is_ltx": True}])
+        self.assertEqual(row["source_urls"], {"JavBus": primary["url"], "JavDB": javdb["url"],
+                                              "AVSOX": javdb["source_urls"]["AVSOX"], "DMM/FANZA": dmm["url"]})

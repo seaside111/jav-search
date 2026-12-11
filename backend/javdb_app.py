@@ -172,7 +172,8 @@ def _collect_movies(fetch_page, max_results: int, deadline: float) -> list[dict]
     return list(movies.values())
 
 
-def fetch_latest(max_results: int, *, zone: str = "censored", diagnostics: dict | None = None) -> list[dict]:
+def fetch_latest(max_results: int, *, zone: str = "censored", diagnostics: dict | None = None,
+                 timeout: float = LATEST_APP_TIMEOUT) -> list[dict]:
     session = load_session()
     if not session or max_results <= 0:
         if diagnostics is not None:
@@ -187,7 +188,7 @@ def fetch_latest(max_results: int, *, zone: str = "censored", diagnostics: dict 
                                   "session_expired" if status == "auth_required" else "unavailable")
         return result
 
-    return _collect_movies(fetch_page, max_results, perf_counter() + LATEST_APP_TIMEOUT)
+    return _collect_movies(fetch_page, max_results, perf_counter() + timeout)
 
 
 def fetch_search(query: str, max_results: int, *, zone: str = "all") -> list[dict]:

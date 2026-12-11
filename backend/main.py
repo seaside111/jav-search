@@ -46,8 +46,8 @@ _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.3"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.3"
+    _IMAGE_VERSION = "1.4.7.4"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.4"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -820,12 +820,16 @@ async def api_latest(source: str = Query(None, description="只抓单个来源�
 
     try:
         javdb_diagnostics = {} if "javdb" in sources else None
+        fc2_diagnostics = {} if "fc2" in sources else None
         options = {"javdb_diagnostics": javdb_diagnostics} if javdb_diagnostics is not None else {}
+        if fc2_diagnostics is not None:
+            options["fc2_diagnostics"] = fc2_diagnostics
         results = await get_latest(proxy=proxy, sources=sources,
                                    per_source=per_source, limits=limits, **options)
         return {"success": True, "source": source or "", "sources": all_sources,
                 "total": len(results), "results": results,
-                **({"javdb_latest": javdb_diagnostics} if javdb_diagnostics else {})}
+                **({"javdb_latest": javdb_diagnostics} if javdb_diagnostics else {}),
+                **({"fc2_latest": fc2_diagnostics} if fc2_diagnostics else {})}
     except Exception as e:
         # 首页最新失败不应阻塞使用，返回空列表 + 错误信息
         return {"success": False, "source": source or "", "results": [], "detail": str(e)}
@@ -1021,6 +1025,7 @@ async def api_get_config():
     # 脱敏返回（隐藏密钥）
     safe_config = dict(config)
     safe_config["javdb_app_session_saved"] = load_session() is not None
+    safe_config["fc2_latest_caps"] = {"legacy": fc2_scraper.FC2_LATEST_MAX, "app": fc2_scraper.FC2_APP_LATEST_MAX}
     for key in ["baidu_secret_key", "aliyun_access_key_secret", "jackett_api_key", "qb_password", "tr_password", "javdb_cookie", "fc2_cookie", "dmm_api_id", "dmm_affiliate_id", "emby_api_key"]:
         if safe_config.get(key):
             v = safe_config[key]
