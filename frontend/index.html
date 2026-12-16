@@ -645,7 +645,7 @@
     </select>
     <button class="btn" id="searchBtn" onclick="doSearch()">搜索</button>
   </div>
-  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.4</div>
+  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.5</div>
   <button class="btn-icon" onclick="openTasks()">任务</button>
   <button class="btn-icon" onclick="openSettings()">
     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -1425,8 +1425,9 @@ function isLazyItem(m) {
   return lazyDetailSources.includes(src);
 }
 
-function javdbAppNeedsLogin() {
-  return Object.values(javdbLatestState?.zones || {}).some(zone => ['session_expired', 'login_required'].includes(zone.app));
+function javdbAppHasStatus(...statuses) {
+  return statuses.includes(fc2LatestState?.app) ||
+    Object.values(javdbLatestState?.zones || {}).some(zone => statuses.includes(zone.app));
 }
 
 function javdbCardUrl(m) {
@@ -1434,7 +1435,8 @@ function javdbCardUrl(m) {
 }
 
 function appCanEnrichJavdb() {
-  return configuredJavdbAppEnabled && configuredJavdbAppSessionSaved && !javdbAppNeedsLogin();
+  return configuredJavdbAppEnabled && configuredJavdbAppSessionSaved &&
+    !javdbAppHasStatus('session_expired', 'login_required', 'upgrade_required');
 }
 
 // ══════════════════════════════════════════
@@ -2762,6 +2764,7 @@ function renderJavdbPreview(m, idx) {
   if (!javdbPreviewId(m)) return '';
   let content;
   if (!configuredJavdbAppEnabled) content = '启用 JavDB App API 后可检查预告片。';
+  else if (javdbAppHasStatus('upgrade_required')) content = 'JavDB App 接口已变更，预告片暂不可用。';
   else if (!appCanEnrichJavdb()) content = '请在设置中登录或重新登录 JavDB App API。';
   else if (m.javdb_preview_status === 'missing') content = 'JavDB 未提供这部影片的预告片。';
   else {
@@ -2878,6 +2881,8 @@ async function openJavdbPreview(idx) {
       if (previewStatus === 'missing') {
         movie.javdb_preview_status = 'missing';
         status.textContent = 'JavDB 未提供这部影片的预告片。';
+      } else if (previewStatus === 'upgrade_required') {
+        status.textContent = 'JavDB App 接口已变更，预告片暂不可用。';
       } else if (['login_required', 'session_expired'].includes(previewStatus)) {
         configuredJavdbAppSessionSaved = false;
         status.textContent = '请在设置中重新登录 JavDB App API。';
@@ -3642,14 +3647,15 @@ async function testJavdbApp(clear = false, probe = false, refresh = false) {
       login_required: clear ? '已清除登录会话。' : '请填写 JavDB 账号和密码后登录。',
       login_failed: '登录失败。请核对 JavDB 账号和密码，并检查网络。',
       login_rejected: 'JavDB 已收到请求并拒绝登录。请核对用户名或注册邮箱、密码及账号验证状态。',
-      upgrade_required: 'JavDB 要求更新 App 登录接口。请更新项目后再试。',
+      upgrade_required: 'JavDB 已更换 App 接口，当前客户端暂不兼容。无需重输密码或清除会话。首页、搜索和详情会尝试网页或其他来源。',
       captcha_unavailable: '未能获取 JavDB 图形验证码，请稍后重试。',
       captcha_required: '请获取并输入图形验证码。',
       captcha_expired: '图形验证码已过期，请重新获取。',
       captcha_invalid: 'JavDB 拒绝了验证码，请重新获取并输入。',
       login_http_error: `登录接口返回 HTTP ${data.http_status || '错误'}。请检查网络出口或代理。`,
-      login_transport_error: '已找到 App API 线路，但未收到有效的登录响应。请检查网络出口或代理。',
-      login_timeout: '已找到 App API 线路，但登录请求超时。',
+      login_transport_error: '未收到有效的 JavDB 登录响应。请检查网络出口或代理。',
+      login_timeout: 'JavDB 登录请求超时。请检查网络出口或代理。',
+      device_store_failed: '无法读取或保存 JavDB 设备凭据。请检查配置目录权限及 javdb-app-device.json 文件。',
       route_unavailable: '无法从后端连到 JavDB App API。请检查部署环境的网络或项目代理。',
       route_ok: `App API 线路可达。${data.host ? ` ${data.host}（${data.elapsed_ms} 毫秒）` : ''}此操作仅测试网络。`,
       request_timeout: 'App API 请求超时。请检查部署环境的网络或项目代理。',
@@ -3658,7 +3664,12 @@ async function testJavdbApp(clear = false, probe = false, refresh = false) {
       session_expired: 'JavDB 已拒绝保存的会话，请填写账号密码和验证码重新登录。',
       session_save_failed: clear ? '清除会话失败。请检查配置目录权限。' : '无法保存会话。请检查配置目录权限。',
     };
-    if (data.logged_in && data.zones) {
+    if (data.status === 'upgrade_required') {
+      if (data.logged_in) configuredJavdbAppSessionSaved = true;
+      resetJavdbAppChallenge();
+      passwordField.value = '';
+      result.textContent = (data.logged_in ? '登录成功，但列表测试受限。' : '') + messages.upgrade_required;
+    } else if (data.logged_in && data.zones) {
       configuredJavdbAppSessionSaved = true;
       const report = [['censored', '有码'], ['uncensored', '无码'], ['fc2', 'FC2']].map(([zone, label]) => {
         const test = data.zones[zone];
@@ -3669,10 +3680,12 @@ async function testJavdbApp(clear = false, probe = false, refresh = false) {
       if (['login_required', 'session_expired'].includes(data.status)) configuredJavdbAppSessionSaved = false;
       result.textContent = messages[data.status] || '测试未完成，请重试。';
     }
-    if ((login && data.logged_in) || (clear && data.status === 'login_required')) {
+    const recovered = data.status === 'ready' && javdbAppHasStatus('upgrade_required');
+    if ((login && data.logged_in) || (clear && data.status === 'login_required') || recovered) {
       usernameField.value = '';
       passwordField.value = '';
       try { sessionStorage.removeItem(_LATEST_CACHE_KEY); } catch {}
+      if (recovered && !isHomeLatest) javdbLatestState = fc2LatestState = null;
       if (isHomeLatest && configuredJavdbAppEnabled) loadLatest();
     }
   } catch {
@@ -4029,7 +4042,8 @@ const _LATEST_CACHE_TTL = 20 * 60 * 1000;
 function saveLatestCache() {
   if (!isHomeLatest) return;
   try {
-    if (javdbAppNeedsLogin() || [javdbLatestState, fc2LatestState].some(state => state && state.returned < state.requested)) {
+    if (javdbAppHasStatus('session_expired', 'login_required', 'upgrade_required') ||
+        [javdbLatestState, fc2LatestState].some(state => state && state.returned < state.requested)) {
       sessionStorage.removeItem(_LATEST_CACHE_KEY);
       return;
     }
@@ -4182,16 +4196,19 @@ function javdbLatestNote() {
   const statuses = Object.values(zones || {}).map(zone => zone.app);
   const notes = [];
   if (returned < requested) notes.push(`JavDB 已获取 ${returned}/${requested} 条`);
-  if (statuses.includes('session_expired')) notes.push('JavDB App 会话已失效，请在设置中重新登录');
+  if (statuses.includes('upgrade_required')) notes.push('JavDB App 接口已变更，暂不可用');
+  else if (statuses.includes('session_expired')) notes.push('JavDB App 会话已失效，请在设置中重新登录');
   else if (statuses.includes('login_required')) notes.push('JavDB App 尚未登录');
   if (Object.values(zones || {}).some(zone => zone.web)) notes.push('已尝试网页回退');
   return notes.length ? ` · ${escHtml(notes.join(' · '))}` : '';
 }
 
 function fc2LatestNote() {
-  if (!fc2LatestState || fc2LatestState.returned >= fc2LatestState.requested) return '';
-  const {requested, returned, app} = fc2LatestState;
-  const reason = app === 'session_expired' ? ' · App 会话已失效，请重新登录' :
+  if (!fc2LatestState) return '';
+  const {requested, returned, app, legacy} = fc2LatestState;
+  if (returned >= requested && app !== 'upgrade_required') return '';
+  const reason = app === 'upgrade_required' ? ' · JavDB App 接口已变更' + (legacy ? '，已尝试其他来源' : '') :
+    app === 'session_expired' ? ' · App 会话已失效，请重新登录' :
     app === 'login_required' ? ' · App 尚未登录' : '';
   return ` · ${escHtml(`FC2 已获取 ${returned}/${requested} 条${reason}`)}`;
 }
@@ -4237,7 +4254,7 @@ async function checkVersion() {
   try {
     const resp = await fetch(`${API}/api/version`, { cache: 'no-store' });
     const d = await safeJson(resp);
-      chip.textContent = 'v' + (d.current || '1.4.7.4');
+      chip.textContent = 'v' + (d.current || '1.4.7.5');
     if (d.update_available && d.latest) {
       chip.classList.add('has-update', 'clickable');
       chip.title = `发现新版本 ${d.latest}（当前 v${d.current}）— 点击查看`;

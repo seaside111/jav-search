@@ -8,6 +8,8 @@ venv/
 # 运行时配置（含密钥/密码，切勿提交）
 config/settings.json
 config/javdb-app-session.json
+config/javdb-app-device.json
+config/.javdb-app-*
 backend/javdb-app-client
 backend/javdb-app-client.exe
 _previewcfg/

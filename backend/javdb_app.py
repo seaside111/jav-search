@@ -19,6 +19,10 @@ import config_manager
 LATEST_APP_TIMEOUT = 5.0
 ZONES = ("censored", "uncensored")
 TEST_ZONES = (*ZONES, "fc2")
+UPGRADE_RETRY_SECONDS = 300
+_upgrade_until = 0.0
+_upgrade_lock = Lock()
+_device_init_lock = Lock()
 
 
 @dataclass(frozen=True)
@@ -100,15 +104,45 @@ def _client_path() -> Path:
 
 
 def _request(operation: str, session: Session | None = None, *, timeout: float = 6, **fields) -> dict:
+    # One protocol rejection can otherwise trigger a failed subprocess per movie.
+    # Manual checks and login attempts always reach the service.
+    global _upgrade_until
+    with _upgrade_lock:
+        if operation in ("browse", "search", "detail", "preview") and monotonic() < _upgrade_until:
+            return {"status": "upgrade_required"}
+    result = _run_client(operation, session, timeout=timeout, **fields)
+    with _upgrade_lock:
+        if result.get("status") == "upgrade_required":
+            _upgrade_until = monotonic() + UPGRADE_RETRY_SECONDS
+        elif operation in ("check", "login", "probe") and result.get("status") in ("ok", "route_ok"):
+            _upgrade_until = 0.0
+    return result
+
+
+def _run_client(operation: str, session: Session | None, *, timeout: float, **fields) -> dict:
     executable = _client_path()
+    device_path = _session_path().with_name("javdb-app-device.json")
     payload = {
         **({"host": session.host, "device_id": session.device_id, "token": session.token} if session else {}),
         **fields,
         "operation": operation,
-        "timeout_ms": max(1, int(timeout * 1000)),
+        "device_path": str(device_path),
         "proxy": config_manager.load().get("proxy") or "",
     }
+    # Concurrent cold starts (e.g. existing sessions after upgrade) must share
+    # the first registration. Once the SDK has saved it, queries run in parallel.
+    deadline = monotonic() + timeout
     try:
+        initializing = not device_path.is_file()
+    except OSError:
+        return {"status": "device_store_failed"}
+    if initializing and not _device_init_lock.acquire(timeout=timeout):
+        return {"status": "request_timeout"}
+    try:
+        timeout = deadline - monotonic()
+        if timeout <= 0:
+            return {"status": "request_timeout"}
+        payload["timeout_ms"] = max(1, round(timeout * 1000))
         result = subprocess.run(
             [str(executable)], input=json.dumps(payload).encode(), stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, timeout=timeout + 0.25,
@@ -124,6 +158,9 @@ def _request(operation: str, session: Session | None = None, *, timeout: float =
         return {"status": "request_timeout"}
     except (OSError, ValueError):
         pass
+    finally:
+        if initializing:
+            _device_init_lock.release()
     return {"status": "request_failed"}
 
 
@@ -184,8 +221,9 @@ def fetch_latest(max_results: int, *, zone: str = "censored", diagnostics: dict 
         result = _browse_recent(session, page, limit, remaining, zone=zone)
         if diagnostics is not None:
             status = result.get("status")
-            diagnostics["app"] = ("ready" if status == "ok" else
-                                  "session_expired" if status == "auth_required" else "unavailable")
+            diagnostics["app"] = {
+                "ok": "ready", "auth_required": "session_expired", "upgrade_required": "upgrade_required",
+            }.get(status, "unavailable")
         return result
 
     return _collect_movies(fetch_page, max_results, perf_counter() + timeout)
@@ -248,6 +286,8 @@ def check_preview(movie_id: str) -> dict:
     if not session:
         return {"status": "login_required"}
     result = _request("preview", session, movie_id=movie_id, timeout=LATEST_APP_TIMEOUT)
+    if result.get("status") == "upgrade_required":
+        return {"status": "upgrade_required"}
     if result.get("status") == "auth_required":
         return {"status": "session_expired"}
     if result.get("status") != "ok":
@@ -262,6 +302,8 @@ def _test_lists(session: Session) -> dict:
     def check(zone: str) -> dict:
         start = perf_counter()
         response = _browse_recent(session, 1, 20, zone=zone)
+        if response.get("status") == "upgrade_required":
+            return {"status": "upgrade_required"}
         movies = response.get("movies")
         if not isinstance(movies, list):
             return {"status": "request_failed"}
@@ -270,11 +312,15 @@ def _test_lists(session: Session) -> dict:
     with ThreadPoolExecutor(max_workers=len(TEST_ZONES)) as workers:
         zones = dict(zip(TEST_ZONES, workers.map(check, TEST_ZONES)))
     status = "ready" if any(zone["status"] == "ok" for zone in zones.values()) else "list_unavailable"
+    if any(zone["status"] == "upgrade_required" for zone in zones.values()):
+        status = "upgrade_required"
     return {"status": status, "logged_in": True, "zones": zones}
 
 
 def request_login_challenge() -> dict:
-    result = _request("captcha", timeout=10)
+    previous = load_session()
+    device_id = previous.device_id if previous else str(uuid4())
+    result = _request("captcha", timeout=10, device_id=device_id)
     if result.get("status") != "ok":
         return _auth_failure(result, "captcha_unavailable")
 
@@ -282,11 +328,10 @@ def request_login_challenge() -> dict:
     if not isinstance(key, str) or not key or not isinstance(image, str) or not image or type(lifetime) is not int or lifetime <= 0:
         return {"status": "captcha_unavailable", "logged_in": False}
 
-    previous = load_session()
     challenge_id = uuid4().hex
     now = monotonic()
     lifetime = min(lifetime, 300)
-    challenge = LoginChallenge(key, previous.device_id if previous else str(uuid4()), now + lifetime)
+    challenge = LoginChallenge(key, device_id, now + lifetime)
     with _challenges_lock:
         for expired_id in [key for key, value in _challenges.items() if value.expires_at <= now]:
             _challenges.pop(expired_id)
@@ -302,6 +347,7 @@ def _auth_failure(result: dict, fallback: str) -> dict:
     known_failures = {
         "client_unavailable", "route_unavailable", "login_rejected", "login_http_error",
         "login_transport_error", "login_timeout", "request_timeout", "upgrade_required", "captcha_invalid",
+        "captcha_expired", "device_store_failed",
     }
     output = {"status": status if status in known_failures else fallback, "logged_in": False}
     if status == "login_http_error" and isinstance(result.get("http_status"), int):
@@ -346,7 +392,8 @@ def probe_app_api() -> dict:
     status = result.get("status")
     if status == "route_ok":
         return {"status": status, "host": result.get("host", ""), "elapsed_ms": result.get("elapsed_ms", 0)}
-    return {"status": status if status in ("client_unavailable", "request_timeout") else "route_unavailable"}
+    known = ("client_unavailable", "request_timeout", "upgrade_required", "device_store_failed")
+    return {"status": status if status in known else "route_unavailable"}
 
 
 def check_app_api() -> dict:
@@ -356,7 +403,10 @@ def check_app_api() -> dict:
     status = _request("check", session).get("status")
     if status != "ok":
         return {
-            "status": {"client_unavailable": "client_unavailable", "auth_required": "session_expired"}.get(status, "auth_unavailable"),
+            "status": {
+                "client_unavailable": "client_unavailable", "auth_required": "session_expired",
+                "upgrade_required": "upgrade_required", "device_store_failed": "device_store_failed",
+            }.get(status, "auth_unavailable"),
             "logged_in": False,
         }
     return _test_lists(session)

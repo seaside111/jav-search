@@ -2,7 +2,7 @@ module github.com/seaside111/jav-search/javdb-client
 
 go 1.27.3
 
-require github.com/FlanChanXwO/javdb-cli v0.8.5
+require github.com/FlanChanXwO/javdb-cli v0.9.1
 
 require (
 	github.com/andybalholm/brotli v1.2.0 // indirect

@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/FlanChanXwO/javdb-cli/sdk"
+	"github.com/FlanChanXwO/javdb-cli/sdk/apierror"
+	api "github.com/FlanChanXwO/javdb-cli/sdk/javdb"
+	"github.com/FlanChanXwO/javdb-cli/sdk/routing"
 )
 
 type request struct {
@@ -24,6 +27,7 @@ type request struct {
 	Token      string `json:"token"`
 	Host       string `json:"host"`
 	DeviceID   string `json:"device_id"`
+	DevicePath string `json:"device_path"`
 	Proxy      string `json:"proxy"`
 	Zone       string `json:"zone"`
 	Page       int    `json:"page"`
@@ -35,15 +39,33 @@ type request struct {
 
 type response map[string]any
 
-func listOrEmpty(rows []map[string]any) []map[string]any {
-	if rows == nil {
-		return []map[string]any{}
+func requiresUpgrade(err error) bool {
+	var apiError *apierror.Error
+	if errors.As(err, &apiError) {
+		return strings.EqualFold(apiError.Action, "UpgradeRequired")
 	}
-	return rows
+	// SelectHost flattens the individual API errors into one string.
+	message := err.Error()
+	return strings.HasPrefix(message, "route selection failed: ") && strings.Contains(message, ": UpgradeRequired:")
+}
+
+// Browse and Search both retain the original movie objects in Data.
+func movieList(data map[string]json.RawMessage) response {
+	raw := data["movies"]
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = json.RawMessage("[]")
+	}
+	return response{"status": "ok", "movies": raw}
 }
 
 func failed(err error) response {
-	var auth *javdb.AuthRequired
+	if errors.Is(err, errDeviceStore) {
+		return response{"status": "device_store_failed"}
+	}
+	if requiresUpgrade(err) {
+		return response{"status": "upgrade_required"}
+	}
+	var auth *apierror.AuthRequired
 	if errors.As(err, &auth) {
 		return response{"status": "auth_required"}
 	}
@@ -51,15 +73,17 @@ func failed(err error) response {
 }
 
 func loginFailure(err error) response {
-	var auth *javdb.AuthRequired
-	var apiError *javdb.APIError
-	if errors.As(err, &auth) {
-		apiError = &auth.API
+	if errors.Is(err, errDeviceStore) {
+		return response{"status": "device_store_failed"}
 	}
-	if apiError != nil || errors.As(err, &apiError) {
+	var apiError *apierror.Error
+	if requiresUpgrade(err) {
+		return response{"status": "upgrade_required"}
+	}
+	if errors.As(err, &apiError) {
 		action := strings.ToLower(apiError.Action)
-		if action == "upgraderequired" {
-			return response{"status": "upgrade_required"}
+		if action == "deviceexpired" {
+			return response{"status": "captcha_expired"}
 		}
 		if strings.Contains(action, "captcha") {
 			return response{"status": "captcha_invalid"}
@@ -72,6 +96,7 @@ func loginFailure(err error) response {
 	}
 	if suffix, ok := strings.CutPrefix(err.Error(), "http "); ok {
 		code, _, _ := strings.Cut(suffix, ":")
+		code, _, _ = strings.Cut(code, "\n")
 		if status, err := strconv.Atoi(code); err == nil && status >= 400 && status <= 599 {
 			return response{"status": "login_http_error", "http_status": status}
 		}
@@ -87,20 +112,43 @@ func send(req request) response {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	if req.Operation == "captcha" || req.Operation == "login" {
-		return submitAuth(ctx, req)
-	}
 	host := req.Host
-	if req.Operation == "probe" {
-		if req.DeviceID == "" {
-			return response{"status": "invalid_request"}
+	auth := req.Operation == "captcha" || req.Operation == "login"
+	if req.DeviceID == "" || req.DevicePath == "" {
+		return response{"status": "invalid_request"}
+	}
+	if auth {
+		// Never accept a caller-supplied destination for passwords.
+		host = authHost
+	} else if req.Operation != "probe" && (host == "" || req.Token == "") {
+		return response{"status": "auth_required"}
+	}
+	store := deviceStore(req.DevicePath)
+	client, err := javdb.New(
+		javdb.WithHost(host), javdb.WithToken(req.Token), javdb.WithDeviceUUID(req.DeviceID),
+		javdb.WithDeviceStore(store), javdb.WithProxy(req.Proxy), javdb.WithTimeout(timeout),
+	)
+	if err != nil {
+		if auth {
+			return loginFailure(err)
 		}
-		probeContext, finishProbe := context.WithTimeout(ctx, 6*time.Second)
-		selected, err := javdb.SelectAutoHost(probeContext, javdb.AutoHostOptions{
-			PreferredHost: host, Proxy: req.Proxy, DeviceUUID: req.DeviceID, Timeout: 3 * time.Second,
+		return failed(err)
+	}
+	if auth {
+		return submitAuth(ctx, client, req)
+	}
+	if req.Operation == "probe" {
+		selected, err := client.SelectHost(ctx, routing.SelectOptions{
+			PreferredHost: host, Proxy: req.Proxy, DeviceUUID: req.DeviceID,
+			DeviceStore: store, Timeout: 5 * time.Second,
 		})
-		finishProbe()
 		if err != nil {
+			if strings.Contains(err.Error(), errDeviceStore.Error()) {
+				return response{"status": "device_store_failed"}
+			}
+			if requiresUpgrade(err) {
+				return response{"status": "upgrade_required"}
+			}
 			return response{"status": "route_unavailable"}
 		}
 		endpoint, err := url.Parse(selected.Host)
@@ -108,16 +156,6 @@ func send(req request) response {
 			return response{"status": "route_unavailable"}
 		}
 		return response{"status": "route_ok", "host": endpoint.Hostname(), "elapsed_ms": selected.Latency.Milliseconds()}
-	}
-	if host == "" || req.Token == "" || req.DeviceID == "" {
-		return response{"status": "auth_required"}
-	}
-	client, err := javdb.New(
-		javdb.WithHost(host), javdb.WithToken(req.Token), javdb.WithDeviceUUID(req.DeviceID),
-		javdb.WithProxy(req.Proxy), javdb.WithTimeout(timeout),
-	)
-	if err != nil {
-		return failed(err)
 	}
 
 	switch req.Operation {
@@ -127,38 +165,42 @@ func send(req request) response {
 		}
 		return response{"status": "ok"}
 	case "browse":
-		result, err := client.Browse(ctx, javdb.BrowseOptions{
+		result, err := client.Browse(ctx, api.BrowseQuery{
 			Zone: req.Zone, Page: req.Page, Limit: req.Limit, Sort: "update", Order: "desc",
 		})
 		if err != nil {
 			return failed(err)
 		}
-		return response{"status": "ok", "movies": listOrEmpty(result.Movies())}
+		return movieList(result.Data)
 	case "search":
-		result, err := client.Search(ctx, req.Query, javdb.SearchOptions{
-			Type: "movie", Zone: req.Zone, Page: req.Page, Limit: req.Limit,
+		result, err := client.Search(ctx, api.SearchQuery{
+			Keyword: req.Query, Dimension: api.DimensionMovie, Zone: req.Zone, Page: req.Page, Limit: req.Limit,
 		})
 		if err != nil {
 			return failed(err)
 		}
-		return response{"status": "ok", "movies": listOrEmpty(result.Movies())}
+		return movieList(result.Data)
 	case "detail", "preview":
-		movie, err := client.MovieDetail(ctx, req.MovieID)
+		movie, err := client.GetMovie(ctx, req.MovieID)
 		if err != nil {
 			return failed(err)
 		}
-		if movie == nil {
+		if movie.Fields == nil {
 			return response{"status": "request_failed"}
 		}
 		if req.Operation == "preview" {
-			return response{"status": "ok", "url": movie["preview_video_url"]}
+			return response{"status": "ok", "url": movie.Fields["preview_video_url"]}
 		}
-		magnets, err := client.MovieMagnets(ctx, req.MovieID)
+		magnets, err := client.ListMovieMagnets(ctx, req.MovieID)
 		if err != nil {
 			return failed(err)
 		}
-		movie["magnets"] = listOrEmpty(magnets)
-		return response{"status": "ok", "movie": movie}
+		rows := make([]map[string]any, len(magnets))
+		for i, magnet := range magnets {
+			rows[i] = magnet.Fields
+		}
+		movie.Fields["magnets"] = rows
+		return response{"status": "ok", "movie": movie.Fields}
 	default:
 		return response{"status": "invalid_request"}
 	}

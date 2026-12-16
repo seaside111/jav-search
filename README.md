@@ -81,7 +81,7 @@ docker stop jav-search && docker rm jav-search
 # 再次执行上面的 docker run 命令即可
 ```
 
-> 当前正式版本为 `v1.4.7.4`，也可以将镜像标签 `:latest` 换成固定版本标签 `:v1.4.7.4`。
+> 当前正式版本为 `v1.4.7.5`，也可以将镜像标签 `:latest` 换成固定版本标签 `:v1.4.7.5`。
 
 版本检测读取 GitHub 的最新正式 Release（`/releases/latest`），不是直接读取 GHCR 的 `:latest` 标签。正式版本必须推送版本 tag；GitHub Actions 会自动创建对应 Release，并把 tag 注入镜像的 `/api/version`。Beta Release 不会作为正式版本参与检测。
 
@@ -130,9 +130,13 @@ FlareSolverr（依次试容器名 / `host.docker.internal` / 网桥网关 / `127
 
 在设置页填写 JavDB 用户名或注册邮箱及密码，点击「登录并测试」获取图形验证码。填入验证码后再次点击登录，后端会分别测试有码、无码和 FC2 列表。账号标识和会话保存到配置目录中的 `javdb-app-session.json`。Docker 持久化挂载 `/config` 后，重启或更新容器可继续使用有效会话。会话到期时需重新登录，项目只在登录请求期间使用密码。
 
+首次请求 App API 时，内置客户端会自动登记设备，将设备凭据单独保存在配置目录的 `javdb-app-device.json` 中。验证码、登录和后续查询共用这份凭据。「清除登录」只删除账号会话。请勿分享这两个文件。升级后可先留空账号密码，点击「登录并测试」复用已有会话，若提示会话失效再重新登录。
+
+如果再次遇到 `UpgradeRequired`，后端会暂停自动请求 App API 5 分钟，首页、搜索和详情会尝试网页或原有来源。可随时点击「测试 App API 网络」复测线路，无需反复输入密码。
+
 启用 App API 与 FC2 来源后，FC2 首页和搜索优先使用 JavDB 对应分区。原有 FC2 来源用于列表补足和失败回退。JavDB 详情支持资料图和按需播放预告片，列表通过橙色文字显示 JavDB 的 LTX 可播放标记或详情确认的 LTX 磁链。
 
-直接从源码运行后端时，在 `backend/javdb_native` 执行 `go build -o ../javdb-app-client .`。Windows 的输出文件名使用 `javdb-app-client.exe`。客户端使用 [JavDB Go SDK](https://github.com/FlanChanXwO/javdb-cli/tree/v0.8.5/sdk)。
+直接从源码运行后端时，在 `backend/javdb_native` 执行 `go build -o ../javdb-app-client .`。Windows 的输出文件名使用 `javdb-app-client.exe`。客户端使用 [JavDB Go SDK v0.9.1](https://github.com/FlanChanXwO/javdb-cli/tree/v0.9.1/sdk)，更新源码后请重新编译客户端。Docker 构建会自动完成此步骤。
 
 ## 登录认证（环境变量）
 

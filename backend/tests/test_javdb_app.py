@@ -41,12 +41,39 @@ class JavdbAppTests(unittest.TestCase):
             {"status": "captcha_invalid"},
         ]
         challenge = javdb_app.request_login_challenge()
+        request.assert_called_once_with("captcha", timeout=10, device_id=SESSION.device_id)
         self.assertEqual(challenge["status"], "captcha_ready")
         self.assertNotIn("upstream-key", json.dumps(challenge))
         args = ("example", "password", challenge["challenge_id"], "code")
         self.assertEqual(javdb_app.login_and_test(*args)["status"], "captcha_invalid")
+        self.assertEqual(request.call_args.kwargs["device_id"], SESSION.device_id)
         self.assertEqual(javdb_app.login_and_test(*args)["status"], "captcha_expired")
         self.assertEqual(request.call_count, 2)
+
+    @patch("javdb_app._request")
+    def test_first_login_keeps_challenge_uuid_and_does_not_send_device_secret(self, request):
+        with tempfile.TemporaryDirectory() as root:
+            session_path = Path(root) / "javdb-app-session.json"
+            device_path = session_path.with_name("javdb-app-device.json")
+            device_path.write_text('{"device_id":"registered","device_secret":"private"}', encoding="utf-8")
+            with patch.object(javdb_app, "_session_path", return_value=session_path):
+                request.side_effect = [
+                    {"status": "ok", "captcha_key": "key", "image": "image", "expires_in": 300},
+                    {"status": "ok", "host": SESSION.host, "token": SESSION.token},
+                    *[{"status": "ok", "movies": []} for _ in javdb_app.TEST_ZONES],
+                ]
+                challenge = javdb_app.request_login_challenge()
+                uuid = request.call_args.kwargs["device_id"]
+                self.assertTrue(uuid)
+                result = javdb_app.login_and_test("user", "password", challenge["challenge_id"], "code")
+                self.assertEqual(result["status"], "ready")
+                self.assertEqual(request.call_args_list[1].kwargs["device_id"], uuid)
+                self.assertEqual(javdb_app.load_session().device_id, uuid)
+                self.assertNotIn("private", session_path.read_text() + json.dumps([result, challenge]))
+                self.assertNotIn("password", session_path.read_text())
+                javdb_app.clear_session()
+                self.assertTrue(device_path.is_file())
+                self.assertFalse(session_path.exists())
 
     @patch("javdb_app._request")
     def test_missing_and_expired_challenges_do_not_submit_password(self, request):
@@ -102,6 +129,43 @@ class JavdbAppTests(unittest.TestCase):
         self.assertEqual(javdb_app.fetch_latest(2, zone="fc2"), [MOVIE])
 
     @patch("javdb_app.load_session", return_value=SESSION)
+    @patch("javdb_app._run_client")
+    def test_protocol_rejection_pauses_only_automatic_requests(self, client, _session):
+        with patch.object(javdb_app, "_upgrade_until", 0), patch.object(javdb_app, "monotonic", return_value=10) as clock:
+            client.return_value = {"status": "upgrade_required", "error": "private"}
+            self.assertEqual(javdb_app.request_login_challenge(), {"status": "upgrade_required", "logged_in": False})
+            diagnostics = {}
+            self.assertEqual(javdb_app.fetch_latest(10, diagnostics=diagnostics), [])
+            self.assertEqual(diagnostics, {"app": "upgrade_required"})
+            self.assertEqual(javdb_app.fetch_search("Example", 1), [])
+            self.assertEqual(javdb_app.fetch_detail(SESSION, "Example1"), {})
+            self.assertEqual(javdb_app.check_preview("Example1"), {"status": "upgrade_required"})
+            client.assert_called_once()
+            self.assertEqual(javdb_app.probe_app_api(), {"status": "upgrade_required"})
+            self.assertEqual(javdb_app.check_app_api(), {"status": "upgrade_required", "logged_in": False})
+            self.assertEqual(client.call_count, 3)
+            clock.return_value += javdb_app.UPGRADE_RETRY_SECONDS
+            client.return_value = {"status": "ok", "movies": [MOVIE]}
+            self.assertEqual(javdb_app.fetch_latest(1), [MOVIE])
+            self.assertEqual(client.call_count, 4)
+
+    @patch("javdb_app.load_session", return_value=SESSION)
+    @patch("javdb_app._run_client")
+    def test_manual_recheck_can_resume_lists_and_report_protocol_change_after_auth(self, client, _session):
+        with patch.object(javdb_app, "_upgrade_until", float("inf")):
+            client.side_effect = lambda op, *_args, **_kwargs: (
+                {"status": "ok"} if op == "check" else {"status": "upgrade_required"}
+            )
+            result = javdb_app.check_app_api()
+            self.assertTrue(result["logged_in"])
+            self.assertEqual(result["status"], "upgrade_required")
+            self.assertTrue(all(zone["status"] == "upgrade_required" for zone in result["zones"].values()))
+            client.side_effect = None
+            client.return_value = {"status": "ok", "movies": [MOVIE]}
+            self.assertEqual(javdb_app.check_app_api()["status"], "ready")
+            self.assertEqual(javdb_app.fetch_latest(1), [MOVIE])
+
+    @patch("javdb_app.load_session", return_value=SESSION)
     @patch("javdb_app._request", return_value={"status": "auth_required"})
     def test_rejected_session_is_distinct_from_network_failure(self, _request, _session):
         self.assertEqual(javdb_app.check_app_api(), {"status": "session_expired", "logged_in": False})
@@ -145,6 +209,8 @@ class JavdbAppTests(unittest.TestCase):
 
         def reply(argv, **kwargs):
             payload = json.loads(kwargs["input"])
+            self.assertEqual(Path(payload["device_path"]), path.with_name("javdb-app-device.json"))
+            self.assertNotIn("device_secret", payload)
             if payload["operation"] == "login":
                 self.assertEqual(payload["username"], "user@example.test")
                 self.assertEqual(payload["password"], password)
@@ -193,7 +259,8 @@ class JavdbAppTests(unittest.TestCase):
     @patch("javdb_app.load_session", return_value=None)
     @patch("javdb_app._request")
     def test_login_preserves_failure_stage_without_echoing_raw_error(self, request, _session):
-        for status in ("route_unavailable", "login_timeout", "login_rejected", "login_transport_error"):
+        for status in ("route_unavailable", "login_timeout", "login_rejected", "login_transport_error",
+                       "upgrade_required", "device_store_failed", "captcha_expired"):
             with self.subTest(status=status):
                 request.return_value = {"status": status, "error": "private"}
                 self.assertEqual(javdb_app.login_and_test("example", "password", self.issue_challenge(), "code"),
@@ -204,6 +271,26 @@ class JavdbAppTests(unittest.TestCase):
 
 
 class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
+    @patch.object(javdb, "_runtime_options", return_value={"app_api_enabled": True})
+    @patch.object(javdb_app, "load_session", return_value=SESSION)
+    @patch.object(javdb_app, "_run_client", return_value={"status": "upgrade_required"})
+    @patch.object(javdb, "_fetch_list_only", new_callable=AsyncMock)
+    @patch.object(fc2, "_legacy_latest", new_callable=AsyncMock)
+    async def test_protocol_change_falls_back_across_sources(self, legacy, web, client, _session, _opts):
+        with patch.object(javdb_app, "_upgrade_until", 0):
+            web.return_value = [{"code": "TEST-001"}]
+            diagnostic = {}
+            rows = await javdb.get_latest(max_results=1, diagnostics=diagnostic)
+            self.assertEqual(rows[0]["code"], "TEST-001")
+            self.assertEqual(diagnostic["zones"]["censored"], {"app": "upgrade_required", "web": True})
+            web.return_value = (rows, "ok")
+            self.assertEqual(await javdb.search_list("Example", "keyword"), rows)
+            legacy.return_value = [{"code": "FC2-PPV-5000000"}]
+            diagnostic = {}
+            self.assertEqual(await fc2.get_latest(max_results=1, diagnostics=diagnostic), legacy.return_value)
+            self.assertEqual(diagnostic, {"requested": 1, "returned": 1, "app": "upgrade_required", "legacy": True})
+            client.assert_called_once()
+
     @patch.object(javdb, "_runtime_options", return_value={"latest_mixed": True, "app_api_enabled": True})
     @patch.object(javdb_app, "load_session", return_value=SESSION)
     @patch.object(javdb_app, "_browse_recent")

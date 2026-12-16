@@ -5,7 +5,7 @@ ARG TARGETARCH
 WORKDIR /src
 COPY backend/javdb_native/go.mod backend/javdb_native/go.sum ./
 RUN go mod download
-COPY backend/javdb_native/main.go backend/javdb_native/captcha.go ./
+COPY backend/javdb_native/main.go backend/javdb_native/captcha.go backend/javdb_native/device.go ./
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-$(go env GOARCH)} \
     go build -mod=readonly -trimpath -ldflags="-s -w" -o /javdb-app-client .
 
@@ -14,7 +14,7 @@ FROM python:3.11-slim
 # Release builds write the Git tag into the image so /api/version always reports
 # the same version as the image tag. It is intentionally not a runtime ENV:
 # Portainer may retain old container environment variables during a recreate.
-ARG JAV_SEARCH_VERSION=1.4.7.4
+ARG JAV_SEARCH_VERSION=1.4.7.5
 
 # 设置工作目录
 WORKDIR /app
