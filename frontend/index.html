@@ -645,7 +645,7 @@
     </select>
     <button class="btn" id="searchBtn" onclick="doSearch()">搜索</button>
   </div>
-  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.6</div>
+  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.7</div>
   <button class="btn-icon" onclick="openTasks()">任务</button>
   <button class="btn-icon" onclick="openSettings()">
     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -782,7 +782,7 @@
           <h3>JavDB App API</h3>
           <div class="setting-row">
             <label class="source-chk"><input type="checkbox" id="cfgJavdbAppEnabled" onchange="updateFc2LatestLimit()"> 按需使用 App API</label>
-            <span class="setting-hint">首页和搜索只取首批列表。点开详情后依次加载影片和磁力，后台刮削不调用 App API。账号受限时请关闭此选项。</span>
+            <span class="setting-hint">首页依次加载无码、有码、FC2 各一页，搜索只取首批列表。点开详情后依次加载影片和磁力，后台刮削不调用 App API。账号受限时请关闭此选项。</span>
           </div>
           <div class="setting-row">
             <label class="source-chk"><input type="checkbox" id="cfgJavdbPrefetchExtras"> 网页模式下补全列表信息</label>
@@ -886,10 +886,10 @@
           <div class="setting-row">
             <label class="setting-label" for="cfgLatestJavdb">首页最新数量 · JavDB</label>
             <input class="setting-input" id="cfgLatestJavdb" type="number" value="40" min="12" max="200">
-            <span class="setting-hint">App API 最多 20 条，混合模式下两个分区平分数量，不自动翻页。</span>
+            <span class="setting-hint">数量仅用于网页模式。启用 App API 并选择 JavDB 时，无码、有码、FC2 各取一页，每页最多 20 条。点击对应分类的「下一页」才加载更多。</span>
           </div>
           <div class="setting-row">
-            <label class="source-chk"><input type="checkbox" id="cfgLatestJavdbMixed"> 首页合并 JavDB 有码和无码</label>
+            <label class="source-chk"><input type="checkbox" id="cfgLatestJavdbMixed"> 网页模式下合并 JavDB 有码和无码</label>
             <span class="setting-hint">两个分区共用上面的数量上限。无码分区可能需要登录。</span>
           </div>
           <div class="setting-row">
@@ -1437,8 +1437,7 @@ function javdbCardUrl(m) {
 }
 
 function appCanEnrichJavdb() {
-  return configuredJavdbAppEnabled && configuredJavdbAppSessionSaved &&
-    !javdbAppHasStatus('session_expired', 'login_required', 'upgrade_required', 'access_restricted');
+  return configuredJavdbAppEnabled && configuredJavdbAppSessionSaved && !appListsPaused();
 }
 
 // ══════════════════════════════════════════
@@ -1629,8 +1628,23 @@ function itemHasSource(m, src) {
   const s = (src || '').toLowerCase();
   return itemSources(m).some(x => (x || '').toLowerCase() === s);
 }
+// 分区按 App 返回顺序保存每页的主索引，合并其他来源时不改变分区和页边界。
+const appZoneLabels = {uncensored: 'JavDB 无码', censored: 'JavDB 有码', fc2: 'JavDB FC2'};
+let homeFeeds = {};
+let homeListQueue = Promise.resolve();
+function activeHomeFeed() {
+  return isHomeLatest ? homeFeeds[activeSourceFilter] : null;
+}
+function appListsPaused() {
+  return javdbAppHasStatus('session_expired', 'login_required', 'upgrade_required', 'access_restricted');
+}
 // 依据当前过滤器重建可见主索引列表（保持原始顺序，索引指向 currentResults）
 function rebuildView() {
+  const feed = activeHomeFeed();
+  if (feed) {
+    viewIndices = feed.pages.flat();
+    return;
+  }
   viewIndices = [];
   for (let i = 0; i < currentResults.length; i++) {
     if (!activeSourceFilter || itemHasSource(currentResults[i], activeSourceFilter)) {
@@ -1639,7 +1653,8 @@ function rebuildView() {
   }
 }
 function viewTotalPages() {
-  return Math.ceil(viewIndices.length / PAGE_SIZE) || 1;
+  const feed = activeHomeFeed();
+  return feed ? feed.pages.length : Math.ceil(viewIndices.length / PAGE_SIZE) || 1;
 }
 // 渲染数据源切换按钮（首页最新 + 搜索结果通用）
 function renderSourceFilter() {
@@ -1651,9 +1666,17 @@ function renderSourceFilter() {
   for (const m of currentResults) {
     for (const s of itemSources(m)) counts[s] = (counts[s] || 0) + 1;
   }
+  const feeds = isHomeLatest ? Object.entries(homeFeeds) : [];
+  if (feeds.length) {
+    delete counts.JavDB;
+    delete counts.FC2;
+    for (const [label, feed] of feeds) {
+      if (feed.pages.length) counts[label] = feed.pages.reduce((n, page) => n + page.length, 0);
+    }
+  }
   const srcNames = Object.keys(counts);
   // 单一来源时无需过滤条
-  if (srcNames.length <= 1) { bar.innerHTML = ''; return; }
+  if (!feeds.length && srcNames.length <= 1) { bar.innerHTML = ''; return; }
   // 仍在加载中的来源（首页最新边抓边显示时显示小圈）
   const loadingSet = (isHomeLatest && window._latestLoadingSources) ? window._latestLoadingSources : new Set();
 
@@ -1675,7 +1698,7 @@ function setSourceFilter(src) {
   for (const k in pageEnrichPromise) delete pageEnrichPromise[k];
   rebuildView();
   renderSourceFilter();
-  showPage(1);
+  showPage(activeHomeFeed()?.page || 1);
 }
 
 // 详情向前预取页数：用户常跳页，预取多页大多是浪费 → 只补当前页（0=不向前预取详情）。
@@ -1765,6 +1788,9 @@ function prewarmCoversAround(p) {
 function showPage(p) {
   const totalPages = viewTotalPages();
   currentPage = Math.min(Math.max(p, 1), totalPages);
+  const feed = activeHomeFeed();
+  if (feed) feed.page = currentPage;
+  if (isHomeLatest && Object.keys(homeFeeds).length) saveLatestCache();
   renderPage();
   // 只补全「当前页」详情（演员/标签等），完成后就地升级卡片。不再向前预取多页详情。
   ensurePageDetails(currentPage).then(() => {
@@ -1796,6 +1822,8 @@ function renderPage(scroll = true) {
 
 // 列举某页的「主索引」（经过滤后；索引指向 currentResults，详情补全照旧按主索引）
 function pageIndices(p) {
+  const feed = activeHomeFeed();
+  if (feed) return feed.pages[p - 1] || [];
   const start = (p - 1) * PAGE_SIZE;
   const end = Math.min(start + PAGE_SIZE, viewIndices.length);
   const out = [];
@@ -1993,12 +2021,18 @@ function upgradePageCards(p, changed = null) {
 }
 
 function gotoPage(p) {
+  const feed = activeHomeFeed();
+  if (feed && p === feed.pages.length + 1 && p === currentPage + 1) {
+    if (!feed.busy && feed.hasMore && !appListsPaused()) loadNextHomePage(feed);
+    return;
+  }
   showPage(p);
 }
 
 function renderPagination(totalPages) {
   const pg = document.getElementById('pagination');
-  if (totalPages <= 1) { pg.innerHTML = ''; return; }
+  const feed = activeHomeFeed();
+  if (totalPages <= 1 && !feed) { pg.innerHTML = ''; return; }
 
   let buttons = '';
   // 上一页
@@ -2019,18 +2053,17 @@ function renderPagination(totalPages) {
     last = p;
   }
 
-  // 下一页
-  buttons += `<button class="pg-btn" ${currentPage===totalPages?'disabled':''} onclick="gotoPage(${currentPage+1})">下一页 ›</button>`;
+  const atEnd = currentPage === totalPages;
+  const disabled = atEnd && (!feed || !feed.hasMore || feed.busy || appListsPaused());
+  const next = !atEnd || !feed ? '下一页 ›' : appListsPaused() ? '已暂停' :
+    feed.busy ? '加载中…' : feed.error ? '重试下一页' : feed.hasMore ? '下一页 ›' : '已到末页';
+  buttons += `<button class="pg-btn" ${disabled?'disabled':''} onclick="gotoPage(${currentPage+1})">${next}</button>`;
 
   const cntLabel = activeSourceFilter
     ? `${viewIndices.length} 条（${escHtml(activeSourceFilter)}） / 共 ${currentResults.length} 条`
     : `${currentResults.length} 条`;
-  pg.innerHTML = `<div class="pg-info">第 ${currentPage} / ${totalPages} 页，${cntLabel}</div><div class="pg-buttons">${buttons}</div>`;
-}
-
-// 注：上方已有同名 gotoPage，此处统一改为走 showPage（含页码钳制 + 按需补全详情）
-function gotoPage(p) {
-  showPage(p);
+  const pageLabel = feed ? `第 ${currentPage} 页，已加载 ${totalPages} 页` : `第 ${currentPage} / ${totalPages} 页`;
+  pg.innerHTML = `<div class="pg-info">${pageLabel}，${cntLabel}</div><div class="pg-buttons">${buttons}</div>`;
 }
 
 function javdbZoneLabel(zone) {
@@ -3046,17 +3079,13 @@ function searchJackettFromDetail(idx, query) {
 // ══════════════════════════════════════════
 function updateFc2LatestLimit() {
   const appEnabled = document.getElementById('cfgJavdbAppEnabled').checked;
-  const limit = appEnabled ? fc2LatestCaps.app : fc2LatestCaps.legacy;
-  document.getElementById('cfgLatestFc2').max = limit;
-  document.getElementById('cfgLatestJavdb').max = appEnabled ? fc2LatestCaps.app : 200;
-  document.getElementById('cfgJavdbPrefetchExtras').disabled = appEnabled;
-  for (const name of ['cfgLatestFc2', 'cfgLatestJavdb']) {
-    const field = document.getElementById(name);
-    if (Number(field.value) > Number(field.max)) field.value = field.max;
+  document.getElementById('cfgLatestFc2').max = fc2LatestCaps.legacy;
+  for (const name of ['cfgLatestFc2', 'cfgLatestJavdb', 'cfgLatestJavdbMixed', 'cfgJavdbPrefetchExtras']) {
+    document.getElementById(name).disabled = appEnabled;
   }
   document.getElementById('cfgLatestFc2Hint').textContent =
-    `App API 最多 ${fc2LatestCaps.app} 条，关闭后旧来源最多 ${fc2LatestCaps.legacy} 条。`;
-  return limit;
+    `网页模式最多 ${fc2LatestCaps.legacy} 条。App API 每页最多 ${fc2LatestCaps.app} 条，与 JavDB 的 FC2 分区共用列表。`;
+  return fc2LatestCaps.legacy;
 }
 
 async function openSettings() {
@@ -3968,7 +3997,11 @@ async function saveSettings(refreshMonitor = true) {
       configuredJavdbPrefetchExtras = payload.javdb_prefetch_extras;
       configuredLatestJavdbMixed = payload.javdb_latest_mixed;
       setLazyDetailSources(payload);
-      if ((latestSourcesChanged || latestJavdbSettingsChanged || latestFc2LimitChanged || latestAppPreferenceChanged) && isHomeLatest && payload.show_latest) loadLatest();
+      const startHome = !showLatestCfg && payload.show_latest && !currentResults.length && !document.getElementById('searchInput').value.trim();
+      showLatestCfg = payload.show_latest;
+      const refreshHome = latestSourcesChanged || latestAppPreferenceChanged ||
+        (!configuredJavdbAppEnabled && (latestJavdbSettingsChanged || latestFc2LimitChanged));
+      if (startHome || (refreshHome && isHomeLatest && showLatestCfg)) loadLatest();
       else if (currentResults.length) ensurePageDetails(currentPage);
       msg.style.color = 'var(--green)';
       msg.textContent = '✓ 设置已保存';
@@ -4099,18 +4132,22 @@ function mergeLatestBatch(items) {
 
 // 首页最新结果缓存到 sessionStorage，避免返回首页时重新抓取。
 // sessionStorage 在同一标签页内（含整页跳转）保留，关闭标签才清，软 TTL 20 分钟。
-const _LATEST_CACHE_KEY = 'jav_latest_cache_v8';
+const _LATEST_CACHE_KEY = 'jav_latest_cache_v9';
+let latestStartedAt = 0;
 const _LATEST_CACHE_TTL = 20 * 60 * 1000;
 function saveLatestCache() {
   if (!isHomeLatest) return;
   try {
-    if ((configuredJavdbAppEnabled && javdbAppHasStatus('session_expired', 'login_required', 'upgrade_required', 'access_restricted')) ||
+    if ((configuredJavdbAppEnabled && appListsPaused()) ||
+        Object.values(homeFeeds).some(feed => !feed.complete || (feed.error && !feed.pages.length)) ||
         [javdbLatestState, fc2LatestState].some(state => state && state.returned < state.requested)) {
       sessionStorage.removeItem(_LATEST_CACHE_KEY);
       return;
     }
     sessionStorage.setItem(_LATEST_CACHE_KEY, JSON.stringify({
-      ts: Date.now(), results: currentResults, page: currentPage, sources: configuredLatestSources,
+      ts: latestStartedAt, results: currentResults, page: currentPage, sources: configuredLatestSources,
+      activeSourceFilter,
+      homeFeeds: Object.fromEntries(Object.entries(homeFeeds).map(([label, {busy, error, ...feed}]) => [label, feed])),
       javdbLimit: configuredLatestJavdbLimit,
       fc2Limit: configuredLatestFc2Limit,
       javdbAppEnabled: configuredJavdbAppEnabled,
@@ -4128,15 +4165,17 @@ function tryRestoreLatest() {
     if (JSON.stringify(c.sources) !== JSON.stringify(configuredLatestSources)) return false;
     if (configuredLatestSources.some(source => source === 'javdb' || source === 'fc2') &&
         (c.javdbAppEnabled ?? false) !== configuredJavdbAppEnabled) return false;
-    if (configuredLatestSources.includes('javdb') &&
+    if (!configuredJavdbAppEnabled && configuredLatestSources.includes('javdb') &&
         ((c.javdbLimit ?? 40) !== configuredLatestJavdbLimit ||
          (c.javdbMixed ?? false) !== configuredLatestJavdbMixed)) return false;
-    if (configuredLatestSources.includes('fc2') && c.fc2Limit !== configuredLatestFc2Limit) return false;
+    if (!configuredJavdbAppEnabled && configuredLatestSources.includes('fc2') && c.fc2Limit !== configuredLatestFc2Limit) return false;
     if (Date.now() - (c.ts || 0) > _LATEST_CACHE_TTL) return false;
     // 恢复状态
     isHomeLatest = true;
     resultsGeneration++;
     currentResults = c.results;
+    latestStartedAt = c.ts;
+    homeFeeds = c.homeFeeds || {};
     for (const item of currentResults) {
       delete item._extra_detail_running;
       delete item._extra_detail_loading;
@@ -4147,7 +4186,7 @@ function tryRestoreLatest() {
       if (key && latestCodeIndex[key] === undefined) latestCodeIndex[key] = i;
     });
     viewIndices = [];
-    activeSourceFilter = null;
+    activeSourceFilter = c.activeSourceFilter || null;
     currentPage = c.page || 1;
     rebuildView();
     renderPage(true);
@@ -4164,13 +4203,91 @@ function tryRestoreLatest() {
   } catch (e) { return false; }
 }
 
-// 首页最新片源：各来源并行抓取，谁先回来谁先显示，慢源随后补入（V1.4.3）
+// 所有 App 首页列表共用队列。用户提前点下一页，也要等首批分区按顺序返回。
+function queueHomeList(task) {
+  homeListQueue = homeListQueue.then(task, task);
+  return homeListQueue;
+}
+
+async function requestHomePage(feed, token) {
+  if (token !== latestLoadToken || !isHomeLatest || appListsPaused()) return [];
+  const page = feed.pages.length + 1;
+  const params = new URLSearchParams({source: feed.source, zone: feed.zone, page});
+  try {
+    const data = await safeJson(await fetch(`${API}/api/latest?${params}`));
+    if (token !== latestLoadToken || !isHomeLatest) return [];
+    if (!javdbLatestState) javdbLatestState = {zones: {}};
+    javdbLatestState.zones[feed.zone] = {app: data.app || 'unavailable'};
+    if (!data.success || data.zone !== feed.zone || data.page !== page || !Array.isArray(data.results)) {
+      feed.error = true;
+      return [];
+    }
+    feed.error = false;
+    feed.hasMore = data.has_more === true;
+    return data.results;
+  } catch {
+    feed.error = true;
+    return [];
+  }
+}
+
+function mergeHomeBatch(rows, feed) {
+  const openedIdx = currentDetailIdx;
+  const opened = detailStillOpen(openedIdx) ? currentResults[openedIdx] : null;
+  const updatedOpenCard = opened && rows.some(item => latestItemKey(item) === latestItemKey(opened));
+  mergeLatestBatch(rows);
+  if (feed) {
+    const seen = new Set(feed.pages.flat());
+    const indices = new Set(rows.map(row => latestCodeIndex[latestItemKey(row)]));
+    const page = [...indices].filter(i => Number.isInteger(i) && !seen.has(i));
+    if (page.length) feed.pages.push(page);
+    else feed.hasMore = false;
+  }
+  if (updatedOpenCard) {
+    refreshDetailContent(openedIdx);
+    refreshOpenDetailData(openedIdx, opened);
+  }
+  rebuildView();
+  renderSourceFilter();
+}
+
+async function loadNextHomePage(feed) {
+  const token = latestLoadToken;
+  const previous = currentPage;
+  feed.busy = true;
+  renderPagination(viewTotalPages());
+  const rows = await queueHomeList(() => requestHomePage(feed, token));
+  if (token !== latestLoadToken || !isHomeLatest) return;
+  feed.busy = false;
+  if (rows.length) mergeHomeBatch(rows, feed);
+  else if (!feed.error) feed.hasMore = false;
+  if (feed.error) showToast(javdbLatestNote().replace(/^ · /, '') || '加载失败，请稍后重试');
+  if (feed === activeHomeFeed() && currentPage === previous && feed.pages.length > previous) {
+    showPage(previous + 1);
+  } else {
+    renderPage(false);
+    saveLatestCache();
+  }
+}
+
+// 其他来源并行，JavDB App 只按顺序取各分区第一页。
 async function loadLatest() {
   const statusText = document.getElementById('statusText');
   const spinner = document.getElementById('spinner');
 
-  const sources = (configuredLatestSources && configuredLatestSources.length)
-    ? configuredLatestSources : ['javbus', 'javdb'];
+  const selected = configuredLatestSources.length ? configuredLatestSources : ['javbus', 'javdb'];
+  const appSource = configuredJavdbAppEnabled && ['javdb', 'fc2'].find(src => selected.includes(src));
+  const sources = appSource ? selected.filter(src => src !== 'javdb' && src !== 'fc2') : selected;
+  homeFeeds = {};
+  if (appSource) {
+    for (const [zone, label] of Object.entries(appZoneLabels)) {
+      if (appSource === 'fc2' && zone !== 'fc2') continue;
+      homeFeeds[label] = {source: appSource, zone, pages: [], page: 1, hasMore: false, complete: false};
+    }
+  }
+  const feeds = Object.values(homeFeeds);
+  const total = sources.length + feeds.length;
+  latestStartedAt = Date.now();
 
   // 新一轮加载：失效旧批次、重置状态
   const token = ++latestLoadToken;
@@ -4188,37 +4305,34 @@ async function loadLatest() {
   window._latestLoadingSources = new Set(sources);
 
   spinner.classList.add('active');
-  statusText.innerHTML = `正在加载最新片源…（0/${sources.length} 个来源）`;
+  document.getElementById('pagination').innerHTML = '';
+  statusText.innerHTML = `正在加载最新片源…（0/${total}）`;
   document.getElementById('results').innerHTML =
-    `<div class="empty"><div class="big-icon">⏳</div><h3>正在抓取最新片源…</h3><p>各数据源并行加载，先到先显示</p></div>`;
+    `<div class="empty"><div class="big-icon">⏳</div><h3>正在抓取最新片源…</h3><p>各列表加载完成后依次显示</p></div>`;
   renderSourceFilter();
 
-  let done = 0, okSources = 0, firstPaint = false;
+  let done = 0, firstPaint = false;
 
-  const fetchOne = async (src) => {
+  const fetchOne = async (src, feed = null) => {
+    if (token !== latestLoadToken) return;
     try {
-      const resp = await fetch(`${API}/api/latest?source=${encodeURIComponent(src)}`);
-      const data = await safeJson(resp);
-      // 本批次已失效（用户已搜索或重新加载）：丢弃
+      let rows;
+      if (feed) {
+        rows = await requestHomePage(feed, token);
+        feed.complete = true;
+      } else {
+        const data = await safeJson(await fetch(`${API}/api/latest?source=${encodeURIComponent(src)}`));
+        if (token !== latestLoadToken || data.disabled) return;
+        if (src === 'javdb') javdbLatestState = data.javdb_latest || null;
+        if (src === 'fc2') fc2LatestState = data.fc2_latest || null;
+        rows = data.success && data.results;
+      }
       if (token !== latestLoadToken || !isHomeLatest) return;
-      if (data.disabled) return;
-      if (src === 'javdb') javdbLatestState = data.javdb_latest || null;
-      if (src === 'fc2') fc2LatestState = data.fc2_latest || null;
-      if (data.success && data.results && data.results.length) {
-        okSources++;
-        const openedIdx = currentDetailIdx;
-        const opened = detailStillOpen(openedIdx) ? currentResults[openedIdx] : null;
-        const updatedOpenCard = opened && data.results.some(item => latestItemKey(item) === latestItemKey(opened));
-        mergeLatestBatch(data.results);
-        if (updatedOpenCard) {
-          refreshDetailContent(openedIdx);
-          refreshOpenDetailData(openedIdx, opened);
-        }
-        rebuildView();
+      if (rows && rows.length) {
+        mergeHomeBatch(rows, feed);
         // 首次拿到数据时把「加载中」占位换成卡片并滚动一次；之后只就地刷新不滚动
         if (!firstPaint) { firstPaint = true; renderPage(true); }
         else renderPage(false);
-        renderSourceFilter();
         saveLatestCache();   // 边抓边缓存，半路跳走也有内容可恢复
         // 当前页详情按需补全
         ensurePageDetails(currentPage).then(() => {
@@ -4233,13 +4347,14 @@ async function loadLatest() {
       done++;
       window._latestLoadingSources.delete(src);
       const srcs = [...new Set(currentResults.flatMap(itemSources))].join(' / ');
-      if (done < sources.length) {
+      if (done < total) {
         statusText.innerHTML =
-          `🆕 最新片源加载中（${done}/${sources.length}）${srcs ? ' · 已到 <strong>' + escHtml(srcs) + '</strong>' : ''}`;
+          `🆕 最新片源加载中（${done}/${total}）${srcs ? ' · 已到 <strong>' + escHtml(srcs) + '</strong>' : ''}`;
       } else {
         // 全部来源返回
         spinner.classList.remove('active');
         const note = javdbLatestNote() + fc2LatestNote();
+        if (activeHomeFeed()) renderPagination(viewTotalPages());
         if (currentResults.length) {
           statusText.innerHTML = `🆕 最新片源 · 来自 <strong>${escHtml(srcs)}</strong>${note}`;
         } else {
@@ -4252,22 +4367,28 @@ async function loadLatest() {
     }
   };
 
-  // 并行抓取所有来源
-  await Promise.all(sources.map(fetchOne));
-  saveLatestCache();   // 全部返回后再存一次完整结果
+  await Promise.all([
+    ...sources.map(src => fetchOne(src)),
+    ...feeds.map(feed => queueHomeList(() => fetchOne(feed.source, feed))),
+  ]);
+  if (token === latestLoadToken) saveLatestCache();
 }
 
 function javdbLatestNote() {
-  if (!javdbLatestState) return '';
-  const {requested, returned, zones} = javdbLatestState;
+  if (!javdbLatestState && !Object.keys(homeFeeds).length) return '';
+  const {requested, returned, zones} = javdbLatestState || {};
   const statuses = Object.values(zones || {}).map(zone => zone.app);
+  if (configuredJavdbAppEnabled) statuses.push(javdbAppStatus);
   const notes = [];
   if (returned < requested) notes.push(`JavDB 已获取 ${returned}/${requested} 条`);
   if (statuses.includes('access_restricted')) notes.push(appRestrictedMessage);
   else if (statuses.includes('upgrade_required')) notes.push('JavDB App 接口已变更，暂不可用');
   else if (statuses.includes('session_expired')) notes.push('JavDB App 会话已失效，请在设置中重新登录');
   else if (statuses.includes('login_required')) notes.push('JavDB App 尚未登录');
-  else if (statuses.includes('unavailable')) notes.push('JavDB App 列表暂不可用');
+  else if (Object.values(homeFeeds).some(feed => feed.error)) {
+    const failed = Object.keys(homeFeeds).filter(label => homeFeeds[label].error);
+    notes.push(failed.join('、') + ' 加载失败');
+  } else if (statuses.includes('unavailable')) notes.push('JavDB App 列表暂不可用');
   return notes.length ? ` · ${escHtml(notes.join(' · '))}` : '';
 }
 
@@ -4321,7 +4442,7 @@ async function checkVersion() {
   try {
     const resp = await fetch(`${API}/api/version`, { cache: 'no-store' });
     const d = await safeJson(resp);
-      chip.textContent = 'v' + (d.current || '1.4.7.6');
+      chip.textContent = 'v' + (d.current || '1.4.7.7');
     if (d.update_available && d.latest) {
       chip.classList.add('has-update', 'clickable');
       chip.title = `发现新版本 ${d.latest}（当前 v${d.current}）— 点击查看`;

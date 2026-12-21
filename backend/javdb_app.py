@@ -225,7 +225,7 @@ def movie_zone(movie: dict) -> str:
     return ""
 
 
-def _first_page(result: dict, limit: int) -> list[dict]:
+def _movie_page(result: dict, limit: int) -> list[dict]:
     rows = result.get("movies")
     if not isinstance(rows, list) or result.get("status", "ok") != "ok":
         return []
@@ -238,7 +238,7 @@ def _first_page(result: dict, limit: int) -> list[dict]:
     return list(movies.values())
 
 
-def fetch_latest(max_results: int, *, zone: str = "censored", diagnostics: dict | None = None,
+def fetch_latest(max_results: int, *, zone: str = "censored", page: int = 1, diagnostics: dict | None = None,
                  timeout: float = LATEST_APP_TIMEOUT) -> list[dict]:
     session = load_session()
     if not session or max_results <= 0:
@@ -246,13 +246,16 @@ def fetch_latest(max_results: int, *, zone: str = "censored", diagnostics: dict 
             diagnostics["app"] = "login_required" if not session else "unavailable"
         return []
     limit = min(max_results, APP_PAGE_SIZE)
-    result = _browse_recent(session, 1, limit, timeout, zone=zone)
+    result = _browse_recent(session, page, limit, timeout, zone=zone)
     if diagnostics is not None:
+        # The SDK returns no page count. Count raw items before filtering or deduplication.
+        if result.get("status") == "ok" and isinstance(result.get("movies"), list):
+            diagnostics["has_more"] = len(result["movies"]) >= limit
         diagnostics["app"] = {
             "ok": "ready", "auth_required": "session_expired", "upgrade_required": "upgrade_required",
             "access_restricted": "access_restricted",
         }.get(result.get("status"), "unavailable")
-    return _first_page(result, limit)
+    return _movie_page(result, limit)
 
 
 def fetch_search(query: str, max_results: int, *, zone: str = "all") -> list[dict]:
@@ -261,7 +264,7 @@ def fetch_search(query: str, max_results: int, *, zone: str = "all") -> list[dic
         return []
     limit = min(max_results, APP_PAGE_SIZE)
     result = _request("search", session, query=query, zone=zone, page=1, limit=limit, timeout=LATEST_APP_TIMEOUT)
-    return _first_page(result, limit)
+    return _movie_page(result, limit)
 
 
 def fetch_detail(session: Session, movie_id: str) -> dict:

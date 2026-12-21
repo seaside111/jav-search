@@ -160,12 +160,16 @@ def verify_fc2_limit(browser):
                     else:
                         route.fulfill(json=config)
                 elif path == "/api/latest":
+                    if config["javdb_app_enabled"]:
+                        assert parse_qs(urlsplit(request.url).query) == {"source": ["fc2"], "zone": ["fc2"], "page": ["1"]}
+                        route.fulfill(json={"success": False, "results": [], "app": "session_expired"})
+                        return
                     requested = config["latest_limits"]["fc2"]
-                    returned = 0 if config["javdb_app_enabled"] else min(100, requested)
+                    returned = min(100, requested)
                     results = [{"code": f"FC2-PPV-{5000000 + i}", "source": "FC2", "detail_loaded": True}
                                for i in range(returned)]
                     route.fulfill(json={"success": True, "results": results, "fc2_latest": {
-                        "app": "session_expired" if config["javdb_app_enabled"] else "disabled",
+                        "app": "disabled",
                         "requested": requested, "returned": returned,
                     }})
                 else:
@@ -179,19 +183,123 @@ def verify_fc2_limit(browser):
             expect(limit).to_have_value("60")
             expect(limit).to_have_attribute("max", "100")
             prefer_app.check()
-            expect(limit).to_have_attribute("max", "20")
-            expect(limit).to_have_value("20")
-            limit.fill("18")
+            expect(limit).to_be_disabled()
+            expect(limit).to_have_value("60")
+            expect(page.locator("#cfgLatestJavdbMixed")).to_be_disabled()
             with page.expect_response(lambda r: "/api/latest?source=fc2" in r.url):
                 page.locator('button[onclick="saveSettings()"]').click()
-            assert config["latest_limits"]["fc2"] == 18
-            expect(page.locator("#statusText")).to_contain_text("FC2 已获取 0/18 条")
+            assert config["latest_limits"]["fc2"] == 60
+            expect(page.locator("#statusText")).to_contain_text("JavDB App 会话已失效")
             prefer_app.uncheck()
             limit.fill("100")
             expect(limit).to_have_attribute("max", "100")
             with page.expect_response(lambda r: "/api/latest?source=fc2" in r.url):
                 page.locator('button[onclick="saveSettings()"]').click()
             assert config["latest_limits"]["fc2"] == 100
+        finally:
+            page.close()
+
+
+def verify_zone_paging(browser):
+    config = {"show_latest": True, "sources": ["javdb", "javbus", "fc2"],
+              "javdb_latest_mixed": True, "javdb_app_enabled": True, "javdb_app_session_saved": True}
+    zones = ["uncensored", "censored", "fc2"]
+    labels = ["JavDB 无码", "JavDB 有码", "JavDB FC2"]
+    with fixture() as (base, _):
+        page = browser.new_page()
+        calls, held, errors = [], [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def handle(route):
+            uri = urlsplit(route.request.url)
+            if not route.request.url.startswith(base):
+                route.abort()
+            elif uri.path == "/api/config":
+                route.fulfill(json=config)
+            elif uri.path == "/api/latest":
+                params = parse_qs(uri.query)
+                if params["source"] == ["javbus"]:
+                    route.fulfill(json={"success": True, "results": [
+                        {"code": "censored-115", "source": "JavBus", "title": "merged"}]})
+                    return
+                assert params["source"] == ["javdb"]
+                zone, number = params["zone"][0], int(params["page"][0])
+                calls.append((zone, number))
+                movies = [{"source": "JavDB", "javdb_zone": zone, "title": "Example",
+                           "sources": ["FC2", "JavDB"] if zone == "fc2" else ["JavDB"],
+                           "code": f"{zone}-{number}{i:02d}"} for i in range(20)]
+                reply = {"success": True, "app": "ready", "zone": zone, "page": number,
+                         "results": movies, "has_more": True}
+                if zone == "uncensored" or (zone == "censored" and number == 2):
+                    held.append((route, reply))
+                elif number == 2:
+                    route.fulfill(json={**reply, "results": movies[:3], "has_more": False})
+                else:
+                    route.fulfill(json=reply)
+            elif uri.path.startswith(("/api/details", "/api/javdb/app")):
+                errors.append(uri.path)
+                route.abort()
+            else:
+                route.continue_()
+
+        def pending_response():
+            # The request event can precede the route callback. Pump Playwright until intercepted.
+            for _ in range(100):
+                if held:
+                    return held.pop()
+                page.wait_for_timeout(20)
+            raise AssertionError(f"Missing intercepted list request: {calls}")
+
+        def select(label):
+            page.locator("#sourceFilter button", has_text=label).click()
+
+        try:
+            page.route("**/*", handle)
+            with page.expect_request("**/api/latest?source=javdb&zone=uncensored&page=1"):
+                page.goto(base)
+            expect(page.locator(".card-code").first).to_have_text("censored-115")
+            assert calls == [(zones[0], 1)]
+            route, reply = pending_response()
+            route.fulfill(json=reply)
+            tabs = page.locator("#sourceFilter button")
+            expect(tabs).to_have_count(5)
+            assert tabs.all_text_contents()[2:] == [f"{label} 20" for label in labels]
+            expected = [(zone, 1) for zone in zones]
+            assert calls == expected
+            page.locator("#pagination button", has_text="下一页").click()
+            for label, zone in zip(labels, zones):
+                select(label)
+                assert page.locator(".card-code").all_text_contents() == [f"{zone}-1{i:02d}" for i in range(20)]
+            assert calls == expected
+            select(labels[1])
+            with page.expect_request("**/api/latest?source=javdb&zone=censored&page=2"):
+                page.evaluate("gotoPage(2); gotoPage(2)")
+            select(labels[2])
+            route, reply = pending_response()
+            route.fulfill(json=reply)
+            expect(tabs.nth(3)).to_contain_text("40")
+            expect(page.locator(".card-code").first).to_have_text("fc2-100")
+            select(labels[1])
+            next_btn = page.locator("#pagination button", has_text="下一页")
+            next_btn.click()
+            expect(page.locator(".card-code").first).to_have_text("censored-200")
+            page.locator("#pagination button", has_text="上一页").click()
+            next_btn.click()
+            select(labels[2])
+            next_btn.click()
+            expect(page.locator(".card")).to_have_count(3)
+            expect(page.locator("#pagination button", has_text="已到末页")).to_be_disabled()
+            select(labels[1])
+            page.reload()
+            expect(page.locator(".card-code").first).to_have_text("censored-200")
+            assert calls == expected + [("censored", 2), ("fc2", 2)]
+            assert not errors, errors
+            with page.expect_request("**/api/latest?source=javdb&zone=uncensored&page=1"):
+                page.evaluate("void loadLatest()")
+            route, reply = pending_response()
+            route.fulfill(json={**reply, "success": False, "results": [], "app": "access_restricted"})
+            expect(page.locator("#statusText")).to_contain_text("已暂停")
+            assert calls[5:] == [("uncensored", 1)]
         finally:
             page.close()
 
@@ -218,7 +326,9 @@ def verify_app_browsing(browser, supplemental=False):
                 elif path == "/api/config":
                     route.fulfill(json=config)
                 elif path == "/api/latest":
-                    route.fulfill(json={"success": True, "results": movies})
+                    zone = parse_qs(urlsplit(request.url).query)["zone"][0]
+                    route.fulfill(json={"success": True, "zone": zone, "page": 1, "app": "ready",
+                                        "results": movies if zone == "uncensored" else []})
                 elif path.startswith("/api/details"):
                     calls.append(path)
                     body = request.post_data_json
@@ -278,6 +388,8 @@ if __name__ == "__main__":
             for open_before_javdb in (False, True):
                 run(browser, open_before_javdb)
                 print(f"PASS DMM first, open before JavDB: {open_before_javdb}")
+            verify_zone_paging(browser)
+            print("PASS sequential zone lists, manual pagination, merge order, cache and restriction")
             for supplemental in (False, True):
                 verify_app_browsing(browser, supplemental)
                 print(f"PASS App list, paging, reload, open, magnets, reopen and early close, supplemental={supplemental}")

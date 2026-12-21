@@ -278,6 +278,47 @@ class AppRequestBudgetTests(unittest.IsolatedAsyncioTestCase):
         javdb_app._save_session(SESSION)
         self.item = {"source": "JavDB", "code": MOVIE["number"], "url": "https://javdb.com/v/Example1"}
 
+    async def test_zone_pages_use_separate_cache_entries_and_one_sdk_page(self):
+        import main
+        self.config.update(javdb_latest_mixed=True, latest_limits={"javdb": 12})
+        self.client.return_value = {"status": "ok", "movies": [
+            {**MOVIE, "id": f"Example{i}", "number": f"TEST-{i:03d}"} for i in range(20)
+        ]}
+        for zone, page in (("uncensored", 1), ("censored", 1), ("uncensored", 2), ("uncensored", 1)):
+            batch = await main.api_latest("javdb", zone, page)
+            self.assertTrue(batch["success"] and batch["has_more"])
+            self.assertEqual((batch["zone"], batch["page"], batch["total"]), (zone, page, 20))
+            self.assertEqual([row["code"] for row in batch["results"]], [f"TEST-{i:03d}" for i in range(20)])
+            self.assertTrue(all(row["javdb_zone"] == zone for row in batch["results"]))
+        self.assertEqual([(c.args[0], c.kwargs["zone"], c.kwargs["page"], c.kwargs["limit"])
+                          for c in self.client.call_args_list], [
+            ("browse", "uncensored", 1, 20), ("browse", "censored", 1, 20), ("browse", "uncensored", 2, 20)])
+
+    async def test_zone_pages_filter_conflicts_and_do_not_refill(self):
+        import main
+        self.client.return_value = {"status": "ok", "movies": [
+            {**MOVIE, "movie_type": 0}, {**MOVIE, "id": "Other", "number": "OTHER-002", "movie_type": 1},
+            {**MOVIE, "id": "Fc2", "number": "FC2-1234567"},
+        ]}
+        for zone, code in (("uncensored", "OTHER-002"), ("censored", "TEST-001"), ("fc2", "FC2-PPV-1234567")):
+            batch = await main.api_latest("javdb", zone)
+            self.assertFalse(batch["has_more"])
+            self.assertEqual([row["code"] for row in batch["results"]], [code])
+        self.config["latest_sources"] = ["fc2"]
+        self.assertEqual((await main.api_latest("fc2", "fc2"))["total"], 1)
+        self.assertEqual(self.client.call_count, 3)
+
+    async def test_invalid_zone_requests_never_start_a_list(self):
+        import main
+        for args in (("javdb", "all", 1), ("javdb", "fc2", 0), ("javdb", None, 2),
+                     ("fc2", "fc2", 1), ("javbus", "censored", 1)):
+            with self.assertRaises(main.HTTPException):
+                await main.api_latest(*args)
+        self.config["javdb_app_enabled"] = False
+        with self.assertRaises(main.HTTPException):
+            await main.api_latest("javdb", "censored")
+        self.client.assert_not_called()
+
     async def test_same_session_first_page_dedup_and_expiry(self):
         import main
         self.client.return_value = {"status": "ok", "movies": [MOVIE]}
@@ -638,7 +679,8 @@ class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 20)
         self.assertEqual(len({row["code"] for row in rows}), 20)
         self.assertEqual([(c.args[1:3], c.kwargs["zone"]) for c in browse.call_args_list], [((1, 20), "fc2")])
-        self.assertEqual(response["fc2_latest"], {"requested": 20, "returned": 20, "app": "ready", "legacy": False})
+        self.assertEqual(response["fc2_latest"], {"requested": 20, "returned": 20, "app": "ready",
+                                                  "legacy": False, "has_more": True})
         legacy.assert_not_awaited()
 
     @patch.object(javdb, "app_enabled")

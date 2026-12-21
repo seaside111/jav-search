@@ -39,7 +39,7 @@ import library
 import actor_scraper
 import auth
 import logging
-from javdb_app import (app_status, check_app_api, check_preview, clear_session, load_session,
+from javdb_app import (APP_PAGE_SIZE, app_status, check_app_api, check_preview, clear_session, load_session,
                        login_and_test, probe_app_api, request_login_challenge)
 from javdb_preview import serve_resource, start_playback
 
@@ -47,8 +47,8 @@ _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.6"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.6"
+    _IMAGE_VERSION = "1.4.7.7"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.7"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -805,9 +805,11 @@ async def api_detail_resolve(req: ResolveDetailRequest):
 
 
 @app.get("/api/latest")
-async def api_latest(source: str = Query(None, description="只抓单个来源（用于首页边抓边显示）")):
+async def api_latest(source: str = Query(None, description="只抓单个来源（用于首页边抓边显示）"),
+                     zone: Optional[str] = None, page: int = 1):
     """
     首页最新片源（未搜索时展示）。来源/数量取自配置。
+    - 指定 zone：只取 JavDB App 指定分区的一页，独立 FC2 来源仅支持 fc2 分区。
     - 不带 source：抓取全部启用来源并合并（兼容旧行为）。
     - 带 source：只抓该来源，前端可对各来源并行请求、边到边显示。
     """
@@ -818,6 +820,17 @@ async def api_latest(source: str = Query(None, description="只抓单个来源�
     all_sources = config.get("latest_sources") or config.get("sources", ["javbus", "javdb"])
     per_source = int(config.get("latest_per_source", 40))
     limits = config.get("latest_limits") or {}
+
+    if zone is not None or page != 1:
+        allowed = (source == "javdb" and zone in ("uncensored", "censored", "fc2")
+                   or source == "fc2" and zone == "fc2")
+        if not (allowed and source in all_sources and config.get("javdb_app_enabled") is True and page > 0):
+            raise HTTPException(status_code=400, detail="请检查 App API、首页来源、分区和页码")
+        diagnostics = {}
+        rows = await javdb_scraper.fetch_app_latest(zone, APP_PAGE_SIZE, page=page, diagnostics=diagnostics)
+        return {"success": diagnostics.get("app") == "ready", "source": source, "zone": zone,
+                "page": page, "results": rows, "total": len(rows), "app": diagnostics.get("app"),
+                "has_more": bool(rows and diagnostics.get("has_more"))}
 
     # 单来源模式：校验来源在启用列表内，只抓这一个（不合并）
     if source:

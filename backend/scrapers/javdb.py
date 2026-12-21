@@ -710,14 +710,20 @@ async def _latest_for_zone(zone: str, proxy: Optional[str], max_results: int,
     return items
 
 
-async def fetch_app_latest(zone: str, max_results: int, *, diagnostics: dict | None = None,
+async def fetch_app_latest(zone: str, max_results: int, *, page: int = 1, diagnostics: dict | None = None,
                            timeout: float = javdb_app.LATEST_APP_TIMEOUT) -> list[dict]:
     kwargs = {"diagnostics": diagnostics} if diagnostics is not None else {}
+    if page != 1:
+        kwargs["page"] = page
     if timeout != javdb_app.LATEST_APP_TIMEOUT:
         kwargs["timeout"] = timeout
     movies = await asyncio.to_thread(javdb_app.fetch_latest, max_results, zone=zone, **kwargs)
     rows = {}
     for movie in movies:
+        # Trust the requested zone when the list omits type, but reject explicit mismatches.
+        actual = "fc2" if javdb_app.fc2_number(movie.get("number")) else javdb_app.movie_zone(movie)
+        if actual and actual != zone:
+            continue
         if row := _app_row(movie, zone):
             key = _app_code_key(row["code"]) or row["url"]
             rows.setdefault(key, row)
