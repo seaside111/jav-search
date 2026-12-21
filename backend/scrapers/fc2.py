@@ -18,6 +18,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from . import javdb
+from javdb_app import APP_PAGE_SIZE
 from . import _missav
 from . import _sukebei
 from ._fsgate import (flaresolverr_request as _fs_request, discover_auto as _fs_discover,
@@ -26,11 +27,9 @@ from ._fsgate import (flaresolverr_request as _fs_request, discover_auto as _fs_
 FC2_BASE = "https://fc2ppvdb.com"
 SOURCE = "FC2"
 
-# The existing sources and authenticated App pagination have separate limits.
+# The App source only requests one short page.
 FC2_LATEST_MAX = 100
-FC2_APP_LATEST_MAX = 200
-_EXTENDED_APP_TIMEOUT = 8.0
-_APP_SUPPLEMENT_TIMEOUT = 8.0
+FC2_APP_LATEST_MAX = APP_PAGE_SIZE
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -574,7 +573,7 @@ async def _missav_for_detail(num: str, proxy: Optional[str]) -> Optional[dict]:
 # 列表级搜索
 # ──────────────────────────────────────────────
 async def search_list(query: str, mode: str, proxy: Optional[str] = None,
-                      max_results: int = 300) -> list[dict]:
+                      max_results: int = 300, *, allow_app: bool = False) -> list[dict]:
     q = (query or "").strip()
     num = _extract_number(q)
 
@@ -585,13 +584,12 @@ async def search_list(query: str, mode: str, proxy: Optional[str] = None,
         or re.search(r"fc2", q, re.I)
         or re.fullmatch(r"\d{5,7}", q)
     )
-    if javdb.app_enabled():
+    if allow_app and javdb.app_enabled():
         app_query = f"FC2-{num}" if looks_like_code else q
-        rows = await javdb.search_app_fc2(app_query, max(20, max_results) if looks_like_code else max_results)
+        rows = await javdb.search_app_fc2(app_query, min(APP_PAGE_SIZE, max_results))
         if looks_like_code:
             rows = [row for row in rows if row["code"] == _display_code(num)]
-        if rows:
-            return rows[:max_results]
+        return rows[:max_results]
     if looks_like_code:
         detail = await fetch_detail(f"{FC2_BASE}/articles/{num}", proxy)
         if detail:
@@ -683,7 +681,7 @@ async def _fetch_fc2ppvdb_latest(proxy: Optional[str], pool: int) -> list[dict]:
     return items
 
 
-async def _legacy_latest(proxy: Optional[str], pool: int, app_codes: set[str], needed: int) -> list[dict]:
+async def _legacy_latest(proxy: Optional[str], pool: int) -> list[dict]:
     sukebei_items = []
     if _sukebei_enabled():
         try:
@@ -694,14 +692,14 @@ async def _legacy_latest(proxy: Optional[str], pool: int, app_codes: set[str], n
             sukebei_items = []
 
     # sukebei 已够量 → 不再碰慢的 fc2ppvdb 首页，直接排序返回（最新且最快）
-    if len(sukebei_items) >= pool or sum(row.get("code") not in app_codes for row in sukebei_items) >= needed:
+    if len(sukebei_items) >= pool:
         items = sukebei_items
     else:
         # 不够（或未启用/失败）：抓 fc2ppvdb 首页补全，rich 为主、sukebei 补新号
         rich = await _fetch_fc2ppvdb_latest(proxy, pool)
         items = _merge_latest(rich, sukebei_items)
 
-    items = _sort_by_number_desc([item for item in items if item.get("code") not in app_codes])[:needed]
+    items = _sort_by_number_desc(items)[:pool]
     items = await _enrich_list_missav(items, proxy)   # 缺标题的卡内联补全（sukebei 卡有标题→跳过，快）
     _apply_cached_missav(items)                        # 已预热的卡升级成干净标题/封面（零网络）
     _schedule_prewarm(items, proxy)                    # 后台慢慢抓 MissAV(含样品图)入缓存
@@ -709,36 +707,21 @@ async def _legacy_latest(proxy: Optional[str], pool: int, app_codes: set[str], n
 
 
 async def get_latest(proxy: Optional[str] = None, max_results: int = 40, *, diagnostics: dict | None = None) -> list[dict]:
-    """Prefer App rows. Legacy providers still fetch no more than 100 candidates."""
+    """Use one App page or the independently configured legacy providers."""
     prefer_app = javdb.app_enabled()
     cap = FC2_APP_LATEST_MAX if prefer_app else FC2_LATEST_MAX
     requested = max(1, min(int(max_results or 40), cap))
-    app_items = []
     if diagnostics is not None:
-        diagnostics.update(requested=requested, returned=0, app="unavailable" if prefer_app else "disabled", legacy=False)
+        diagnostics.update(requested=requested, returned=0, app="unavailable" if prefer_app else "disabled",
+                           legacy=not prefer_app)
     if prefer_app:
         options = {"diagnostics": diagnostics} if diagnostics is not None else {}
-        if requested > FC2_LATEST_MAX:
-            options["timeout"] = _EXTENDED_APP_TIMEOUT
-        app_items = await javdb.fetch_app_latest("fc2", requested, **options)
-
-    fallback = len(app_items) < requested
-    legacy_items = []
-    if fallback:
-        pool = min(requested, FC2_LATEST_MAX)
-        app_codes = {item["code"] for item in app_items}
-        needed = requested - len(app_items) if app_items else pool
-        supplement = _legacy_latest(proxy, pool, app_codes, min(needed, pool))
-        try:
-            legacy_items = await asyncio.wait_for(supplement, timeout=_APP_SUPPLEMENT_TIMEOUT if app_items else None)
-        except Exception as exc:
-            if not app_items:
-                raise
-            print(f"[FC2] 旧来源补充失败，保留 App 列表: {type(exc).__name__}")
-
-    rows = _sort_by_number_desc(_merge_latest(app_items, legacy_items))[:requested]
+        rows = await javdb.fetch_app_latest("fc2", requested, **options)
+    else:
+        rows = await _legacy_latest(proxy, requested)
+    rows = _sort_by_number_desc(rows)[:requested]
     if diagnostics is not None:
-        diagnostics.update(returned=len(rows), legacy=fallback)
+        diagnostics.update(returned=len(rows))
     return rows
 
 

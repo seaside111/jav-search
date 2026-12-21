@@ -58,7 +58,32 @@ func movieList(data map[string]json.RawMessage) response {
 	return response{"status": "ok", "movies": raw}
 }
 
+// Fail closed on explicit denials. These are defensive indicators, not a
+// claim about the service's exact suspension reason or quota.
+func restricted(err error) bool {
+	msg := strings.ToLower(err.Error())
+	if strings.HasPrefix(msg, "http 403") || strings.HasPrefix(msg, "http 429") {
+		return true
+	}
+	var apiErr *apierror.Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	compact := strings.NewReplacer(" ", "", "_", "", "-", "").Replace(msg)
+	for _, term := range []string{"suspend", "ratelimit", "toomanyrequests", "banned", "forbidden",
+		"accessdenied", "accountlocked", "normalbrowsing", "unusualactivity", "常规浏览", "常規瀏覽", "已暂停", "已暫停", "被暂停", "被暫停",
+		"过于频繁", "過於頻繁", "已封禁", "已停權"} {
+		if strings.Contains(compact, term) {
+			return true
+		}
+	}
+	return false
+}
+
 func failed(err error) response {
+	if restricted(err) {
+		return response{"status": "access_restricted"}
+	}
 	if errors.Is(err, errDeviceStore) {
 		return response{"status": "device_store_failed"}
 	}
@@ -66,13 +91,16 @@ func failed(err error) response {
 		return response{"status": "upgrade_required"}
 	}
 	var auth *apierror.AuthRequired
-	if errors.As(err, &auth) {
+	if errors.As(err, &auth) || strings.HasPrefix(err.Error(), "http 401") {
 		return response{"status": "auth_required"}
 	}
 	return response{"status": "request_failed"}
 }
 
 func loginFailure(err error) response {
+	if restricted(err) {
+		return response{"status": "access_restricted"}
+	}
 	if errors.Is(err, errDeviceStore) {
 		return response{"status": "device_store_failed"}
 	}
@@ -180,7 +208,7 @@ func send(req request) response {
 			return failed(err)
 		}
 		return movieList(result.Data)
-	case "detail", "preview":
+	case "detail":
 		movie, err := client.GetMovie(ctx, req.MovieID)
 		if err != nil {
 			return failed(err)
@@ -188,9 +216,8 @@ func send(req request) response {
 		if movie.Fields == nil {
 			return response{"status": "request_failed"}
 		}
-		if req.Operation == "preview" {
-			return response{"status": "ok", "url": movie.Fields["preview_video_url"]}
-		}
+		return response{"status": "ok", "movie": movie.Fields}
+	case "magnets":
 		magnets, err := client.ListMovieMagnets(ctx, req.MovieID)
 		if err != nil {
 			return failed(err)
@@ -199,8 +226,7 @@ func send(req request) response {
 		for i, magnet := range magnets {
 			rows[i] = magnet.Fields
 		}
-		movie.Fields["magnets"] = rows
-		return response{"status": "ok", "movie": movie.Fields}
+		return response{"status": "ok", "magnets": rows}
 	default:
 		return response{"status": "invalid_request"}
 	}

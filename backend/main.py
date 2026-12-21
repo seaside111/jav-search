@@ -39,15 +39,16 @@ import library
 import actor_scraper
 import auth
 import logging
-from javdb_app import check_app_api, check_preview, clear_session, load_session, login_and_test, probe_app_api, request_login_challenge
+from javdb_app import (app_status, check_app_api, check_preview, clear_session, load_session,
+                       login_and_test, probe_app_api, request_login_challenge)
 from javdb_preview import serve_resource, start_playback
 
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.5"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.5"
+    _IMAGE_VERSION = "1.4.7.6"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.6"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -208,14 +209,16 @@ class DetailItem(BaseModel):
 
 
 class DetailsRequest(BaseModel):
-    items: list[DetailItem]        # 需补全详情的条目（前台当前页 + 预取下一页）
-    app_only: bool = False
+    items: list[DetailItem]        # App API 只接受用户打开的单条详情
+    app_only: bool = False  # Legacy background requests never fetch App data.
+    opened: bool = False
 
 
 class ResolveDetailRequest(BaseModel):
     code: str
     source: str
     url: Optional[str] = None
+    opened: bool = False
 
 
 class TranslateRequest(BaseModel):
@@ -718,10 +721,12 @@ async def api_search(req: SearchRequest):
             proxy=proxy,
             sources=sources,
             max_results=max_results,
+            interactive=True,
         )
         return {
             "success": True,
             "mode": mode,
+            "javdb_app_status": app_status() if config.get("javdb_app_enabled") else "",
             "total": len(results),
             "results": results,
         }
@@ -732,7 +737,7 @@ async def api_search(req: SearchRequest):
 @app.post("/api/details")
 async def api_details(req: DetailsRequest):
     """
-    按需补全详情。前台对「当前页 + 预取下一页」的条目调用本接口，
+    按需补全详情。App API 仅允许点开单条影片，其他模式可按页补全。
     服务端并发抓取各自来源的详情页并返回（与输入顺序一致，失败项为 null）。
     详情缓存在 scrapers.enrich 内部统一处理（按 url 缓存，前台预抓/点开/刮削回源共享），
     故命中缓存的条目直接返回、不重复抓取（尤其 JavDB 经 FlareSolverr 的磁力/样品图）。
@@ -745,9 +750,11 @@ async def api_details(req: DetailsRequest):
     config = load_config()
     proxy = config.get("proxy") or None
     try:
-        options = {"app_only": True, "concurrency": 3} if req.app_only else {}
-        results = await enrich(items, proxy=proxy, **options)
-        return {"success": True, "results": results}
+        if req.app_only or (config.get("javdb_app_enabled") and (not req.opened or len(req.items) != 1)):
+            return {"success": True, "results": [None] * len(items)}
+        results = await enrich(items, proxy=proxy, interactive=req.opened and len(req.items) == 1)
+        return {"success": True, "results": results,
+                "javdb_app_status": app_status() if config.get("javdb_app_enabled") else ""}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"详情抓取失败: {str(e)}")
 
@@ -768,6 +775,8 @@ async def api_detail_resolve(req: ResolveDetailRequest):
         return {"success": True, "status": "disabled", "detail": None}
     proxy = config.get("proxy") or None
     url = (req.url or "").strip()
+    if config.get("javdb_app_enabled") and source in ("javdb", "fc2") and (not req.opened or not url):
+        return {"success": True, "status": "disabled", "detail": None}
     try:
         seed = None
         if not url:
@@ -786,9 +795,10 @@ async def api_detail_resolve(req: ResolveDetailRequest):
         if not url:
             return {"success": True, "status": "empty", "detail": seed}
         result = await enrich([{"url": url, "source": source, "code": code}], proxy=proxy,
-                              concurrency=1, per_timeout=15.0, with_status=True)
+                              concurrency=1, per_timeout=15.0, with_status=True, interactive=req.opened)
         detail, status = result[0] if result else (None, "error")
-        return {"success": True, "status": status, "detail": detail, "url": url}
+        return {"success": True, "status": status, "detail": detail, "url": url,
+                "javdb_app_status": app_status() if config.get("javdb_app_enabled") else ""}
     except Exception as e:
         return {"success": True, "status": "error", "detail": None,
                 "error": f"{type(e).__name__}: {e}"}
@@ -858,6 +868,12 @@ def api_javdb_app_test():
 @app.get("/api/javdb/app/probe")
 def api_javdb_app_probe():
     return JSONResponse(probe_app_api(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/javdb/app/magnets/{movie_id}")
+async def api_javdb_app_magnets(movie_id: str):
+    data = await javdb_scraper.load_app_magnets(movie_id) if javdb_scraper.app_enabled() else {"status": "disabled"}
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/javdb/app/preview/{movie_id}")
@@ -1025,6 +1041,7 @@ async def api_get_config():
     # 脱敏返回（隐藏密钥）
     safe_config = dict(config)
     safe_config["javdb_app_session_saved"] = load_session() is not None
+    safe_config["javdb_app_status"] = app_status()
     safe_config["fc2_latest_caps"] = {"legacy": fc2_scraper.FC2_LATEST_MAX, "app": fc2_scraper.FC2_APP_LATEST_MAX}
     for key in ["baidu_secret_key", "aliyun_access_key_secret", "jackett_api_key", "qb_password", "tr_password", "javdb_cookie", "fc2_cookie", "dmm_api_id", "dmm_affiliate_id", "emby_api_key"]:
         if safe_config.get(key):

@@ -36,6 +36,18 @@ func TestUpgradeRequired(t *testing.T) {
 	}
 }
 
+func TestAccessRestriction(t *testing.T) {
+	for _, err := range []error{
+		errors.New("http 429\ndecode: response"),
+		&apierror.Error{Action: "RateLimited"},
+		&apierror.AuthRequired{API: apierror.Error{Message: "获取信息超过常规浏览，账号被暂停"}},
+	} {
+		if res := failed(err); res["status"] != "access_restricted" || len(res) != 1 {
+			t.Fatal("expected sanitized restriction")
+		}
+	}
+}
+
 func TestLoginFailure(t *testing.T) {
 	for _, test := range []struct {
 		input  error
@@ -46,9 +58,9 @@ func TestLoginFailure(t *testing.T) {
 		{&apierror.Error{Action: "InvalidCaptcha"}, "captcha_invalid"},
 		{&apierror.Error{Action: "DeviceExpired"}, "captcha_expired"},
 		{errDeviceStore, "device_store_failed"},
-		{errors.New("http 403\ndecode: upstream HTML"), "login_http_error"},
+		{errors.New("http 403\ndecode: upstream HTML"), "access_restricted"},
 		{context.DeadlineExceeded, "login_timeout"},
-		{errors.New("http 403: private upstream response"), "login_http_error"},
+		{errors.New("http 403: private upstream response"), "access_restricted"},
 		{errors.New("TLS connection failed"), "login_transport_error"},
 	} {
 		result := loginFailure(test.input)
@@ -129,6 +141,7 @@ func TestDeviceAndCaptchaLogin(t *testing.T) {
 }
 
 func TestCatalogCompatibility(t *testing.T) {
+	var details, links atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v2/devices" {
 			io.WriteString(w, `{"success":1,"data":{"device_id":"device","device_secret":"test"}}`)
@@ -147,8 +160,10 @@ func TestCatalogCompatibility(t *testing.T) {
 			}
 			io.WriteString(w, `{"success":1,"data":{"movies":[{"id":"Example","movie_type":3}],"actors":[]}}`)
 		case "/api/v4/movies/Example":
+			details.Add(1)
 			io.WriteString(w, `{"success":1,"data":{"movie":{"id":"Example","preview_video_url":"preview"}}}`)
 		case "/api/v1/movies/Example/magnets":
+			links.Add(1)
 			io.WriteString(w, `{"success":1,"data":{"magnets":[{"hash":"example","size":12}]}}`)
 		default:
 			http.NotFound(w, r)
@@ -157,16 +172,14 @@ func TestCatalogCompatibility(t *testing.T) {
 	defer server.Close()
 	req := request{Host: server.URL, DevicePath: filepath.Join(t.TempDir(), "device.json"), DeviceID: "uuid",
 		Token: "saved", MovieID: "Example", Query: "A+B", Zone: "fc2", Page: 2, Limit: 40, TimeoutMS: 3000}
-	for _, op := range []string{"browse", "search", "preview", "detail"} {
+	for _, op := range []string{"browse", "search", "detail", "magnets"} {
 		req.Operation = op
 		res := send(req)
 		raw, _ := json.Marshal(res)
 		var fields struct {
-			Movies []map[string]any `json:"movies"`
-			Movie  struct {
-				ID      string           `json:"id"`
-				Magnets []map[string]any `json:"magnets"`
-			} `json:"movie"`
+			Movies  []map[string]any `json:"movies"`
+			Movie   map[string]any   `json:"movie"`
+			Magnets []map[string]any `json:"magnets"`
 		}
 		if res["status"] != "ok" || json.Unmarshal(raw, &fields) != nil {
 			t.Fatalf("%s: %v", op, res["status"])
@@ -176,13 +189,15 @@ func TestCatalogCompatibility(t *testing.T) {
 			if len(fields.Movies) != 1 || fields.Movies[0]["movie_type"] != float64(3) {
 				t.Fatalf("%s dropped original fields", op)
 			}
-		case "preview":
-			if res["url"] != "preview" {
-				t.Fatal("missing preview")
-			}
 		case "detail":
-			if fields.Movie.ID != "Example" || len(fields.Movie.Magnets) != 1 || fields.Movie.Magnets[0]["hash"] != "example" {
-				t.Fatal("lost detail or magnet fields")
+			if fields.Movie["id"] != "Example" || fields.Movie["preview_video_url"] != "preview" ||
+				details.Load() != 1 || links.Load() != 0 {
+				t.Fatal("detail must return preview metadata without fetching magnets")
+			}
+		case "magnets":
+			if len(fields.Magnets) != 1 || fields.Magnets[0]["hash"] != "example" ||
+				details.Load() != 1 || links.Load() != 1 {
+				t.Fatal("magnets must make just one separate request")
 			}
 		}
 	}

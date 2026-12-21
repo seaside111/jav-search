@@ -13,6 +13,8 @@ import os
 import json
 import time
 import hashlib
+import re
+from threading import Lock
 from pathlib import Path
 from typing import Optional
 
@@ -26,6 +28,53 @@ def _key(url: str) -> str:
     return hashlib.sha256((url or "").encode("utf-8")).hexdigest()
 
 
+# Existing files are named by URL hash. Index only URL hints, never expose
+# another session's data. The caller still reads through the scoped cache key.
+_index_dir = None
+_by_code = {}
+_index_lock = Lock()
+_scan_lock = Lock()
+
+
+def _code_key(code: str) -> str:
+    value = re.sub(r"[^A-Z0-9]", "", code.upper())
+    return re.sub(r"^FC2(?:PPV)?([0-9]{5,7})$", r"FC2PPV\1", value)
+
+
+def _index_detail(index, data):
+    if not isinstance(data, dict) or not data.get("detail_loaded"):
+        return
+    code, url = data.get("code"), data.get("url")
+    if isinstance(code, str) and isinstance(url, str) and code and url:
+        index.setdefault(_code_key(code), set()).add(url)
+
+
+def urls_for_code(code: str) -> list[str]:
+    """Build once on a worker thread. Revalidate TTL and identity on every read."""
+    global _index_dir, _by_code
+    # The disk scan may be slow on a NAS. Don't hold the write lock while reading.
+    with _scan_lock:
+        if _index_dir != _DIR:
+            index = {}
+            cutoff = time.time() - _TTL
+            try:
+                for path in _DIR.glob("*.json"):
+                    try:
+                        if path.stat().st_mtime > cutoff:
+                            _index_detail(index, json.loads(path.read_text(encoding="utf-8")))
+                    except (OSError, ValueError):
+                        continue
+            except OSError:
+                pass
+            with _index_lock:
+                for stamp, data in list(_mem.values()):
+                    if stamp > cutoff:
+                        _index_detail(index, data)
+                _by_code, _index_dir = index, _DIR
+        with _index_lock:
+            return sorted(_by_code.get(_code_key(code), ()))
+
+
 def get(url: str) -> Optional[dict]:
     if not url:
         return None
@@ -35,9 +84,12 @@ def get(url: str) -> Optional[dict]:
         return hit[1]
     f = _DIR / f"{_key(url)}.json"
     try:
-        if f.exists() and now - f.stat().st_mtime < _TTL:
+        stamp = f.stat().st_mtime
+        if now - stamp < _TTL:
             data = json.loads(f.read_text(encoding="utf-8"))
-            _mem[url] = (now, data)
+            if not isinstance(data, dict):
+                return None
+            _mem[url] = (stamp, data)
             return data
     except Exception:
         pass
@@ -50,6 +102,9 @@ def put(url: str, data: dict) -> None:
     if len(_mem) >= _MEM_MAX:
         _mem.pop(next(iter(_mem)), None)
     _mem[url] = (time.time(), data)
+    with _index_lock:
+        if _index_dir == _DIR:
+            _index_detail(_by_code, data)
     try:
         _DIR.mkdir(parents=True, exist_ok=True)
         f = _DIR / f"{_key(url)}.json"

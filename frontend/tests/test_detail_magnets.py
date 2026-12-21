@@ -42,7 +42,10 @@ def fixture():
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                pass  # Reload or close can cancel lazy cover downloads.
 
         def do_GET(self):
             uri = urlsplit(self.path)
@@ -77,7 +80,13 @@ def fixture():
             else:
                 self.send({"success": True, "status": "disabled", "detail": None})
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    # Windows can allocate low ephemeral ports (including SIP 5060/5061),
+    # which browsers reject before any fixture request reaches the server.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    while server.server_port in {5060, 5061, 554, 6000, *range(6665, 6670), 6697, 10080}:
+        server.server_close()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    with server:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -134,7 +143,7 @@ def verify_supplemental_links(page):
 
 def verify_fc2_limit(browser):
     config = {"show_latest": True, "sources": ["fc2"], "latest_sources": ["fc2"],
-              "latest_limits": {"fc2": 60}, "fc2_latest_caps": {"legacy": 100, "app": 200},
+              "latest_limits": {"fc2": 60}, "fc2_latest_caps": {"legacy": 100, "app": 20},
               "javdb_app_enabled": False}
     with fixture() as (base, _release):
         page = browser.new_page()
@@ -152,7 +161,7 @@ def verify_fc2_limit(browser):
                         route.fulfill(json=config)
                 elif path == "/api/latest":
                     requested = config["latest_limits"]["fc2"]
-                    returned = min(100, requested)
+                    returned = 0 if config["javdb_app_enabled"] else min(100, requested)
                     results = [{"code": f"FC2-PPV-{5000000 + i}", "source": "FC2", "detail_loaded": True}
                                for i in range(returned)]
                     route.fulfill(json={"success": True, "results": results, "fc2_latest": {
@@ -170,17 +179,94 @@ def verify_fc2_limit(browser):
             expect(limit).to_have_value("60")
             expect(limit).to_have_attribute("max", "100")
             prefer_app.check()
-            expect(limit).to_have_attribute("max", "200")
-            limit.fill("180")
+            expect(limit).to_have_attribute("max", "20")
+            expect(limit).to_have_value("20")
+            limit.fill("18")
             with page.expect_response(lambda r: "/api/latest?source=fc2" in r.url):
                 page.locator('button[onclick="saveSettings()"]').click()
-            assert config["latest_limits"]["fc2"] == 180
-            expect(page.locator("#statusText")).to_contain_text("FC2 已获取 100/180 条")
+            assert config["latest_limits"]["fc2"] == 18
+            expect(page.locator("#statusText")).to_contain_text("FC2 已获取 0/18 条")
             prefer_app.uncheck()
+            limit.fill("100")
             expect(limit).to_have_attribute("max", "100")
             with page.expect_response(lambda r: "/api/latest?source=fc2" in r.url):
                 page.locator('button[onclick="saveSettings()"]').click()
             assert config["latest_limits"]["fc2"] == 100
+        finally:
+            page.close()
+
+
+def verify_app_browsing(browser, supplemental=False):
+    config = {"show_latest": True, "sources": ["javdb", "javbus"], "latest_sources": ["javdb"],
+              "javdb_app_enabled": True, "javdb_prefetch_extras": True, "javdb_app_session_saved": True}
+    movies = [{**JAVDB, "source_urls": {}, "sources": ["JavDB"], "code": f"TEST-{i:03d}",
+               "url": f"https://javdb.com/v/Example{i}"} for i in range(1, 21)]
+    movies[-1]["cover"] = ""
+    if supplemental:
+        movies[0] = {**movies[0], "source": "JavBus", "url": "https://example.test/one",
+                     "source_urls": {"JavDB": JAVDB["url"]}, "detail_loaded": True}
+    with fixture() as (base, _):
+        page = browser.new_page()
+        calls, held, errors = [], [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            def handle(route):
+                request = route.request
+                path = urlsplit(request.url).path
+                if not request.url.startswith(base):
+                    route.abort()
+                elif path == "/api/config":
+                    route.fulfill(json=config)
+                elif path == "/api/latest":
+                    route.fulfill(json={"success": True, "results": movies})
+                elif path.startswith("/api/details"):
+                    calls.append(path)
+                    body = request.post_data_json
+                    assert body.get("opened") is True
+                    item = body.get("items", [body])[0]
+                    assert len(body.get("items", [body])) == 1
+                    detail = {**item, "javdb_magnets_pending": True, "detail_loaded": True,
+                              "description": "detail received"}
+                    reply = {"success": True, "results": [detail], "detail": detail, "url": item["url"]}
+                    if item["url"].endswith("Example2"):
+                        held.append((route, reply))
+                    else:
+                        route.fulfill(json=reply)
+                elif path.startswith("/api/javdb/app/"):
+                    calls.append(path)
+                    route.fulfill(json={"status": "ok", "magnets": MAGNETS})
+                else:
+                    route.continue_()
+
+            page.route("**/*", handle)
+            page.goto(base)
+            expect(page.locator(".card").first).to_be_visible()
+            page.evaluate("showPage(2)")
+            page.evaluate("showPage(1)")
+            page.reload()
+            page.wait_for_load_state("networkidle")
+            assert calls == [], calls
+            page.locator(".card .card-cover").first.click()
+            expect(page.locator("#detailContent .detail-magnet a.mag-link")).to_have_count(2)
+            page.evaluate("closeDetail()")
+            page.evaluate("openDetail(0)")
+            expect(page.locator("#detailContent .detail-magnet a.mag-link")).to_have_count(2)
+            page.evaluate("closeDetail()")
+            expected = ["/api/details/resolve" if supplemental else "/api/details", "/api/javdb/app/magnets/Example1"]
+            assert calls == expected, calls
+            with page.expect_request("**/api/details"):
+                page.locator(".card .card-cover").nth(1).click()
+            page.wait_for_function("() => document.getElementById('detailOverlay').classList.contains('open')")
+            assert held, calls
+            page.evaluate("closeDetail()")
+            route, reply = held.pop()
+            route.fulfill(json=reply)
+            page.wait_for_load_state("networkidle")
+            assert calls == expected + ["/api/details"], calls
+            page.evaluate("openDetail(1)")
+            expect(page.locator("#detailContent .detail-magnet a.mag-link")).to_have_count(2)
+            assert calls == expected + ["/api/details", "/api/javdb/app/magnets/Example2"], calls
+            assert not errors, errors
         finally:
             page.close()
 
@@ -192,6 +278,9 @@ if __name__ == "__main__":
             for open_before_javdb in (False, True):
                 run(browser, open_before_javdb)
                 print(f"PASS DMM first, open before JavDB: {open_before_javdb}")
+            for supplemental in (False, True):
+                verify_app_browsing(browser, supplemental)
+                print(f"PASS App list, paging, reload, open, magnets, reopen and early close, supplemental={supplemental}")
             verify_fc2_limit(browser)
             print("PASS FC2 limit, save, refresh and expired-session notice")
         finally:

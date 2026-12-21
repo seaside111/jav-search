@@ -41,7 +41,7 @@ from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 from pydantic import BaseModel
 
 from config_manager import load as load_config
-from scrapers import search, search_source_status, SEARCH_MODE_CODE
+from scrapers import cached_scrape_detail, search, search_source_status, SEARCH_MODE_CODE
 from translator import translate
 
 router = APIRouter(prefix="/api/library")
@@ -2550,9 +2550,15 @@ async def _scrape_one(filepath: str, overwrite: bool, config: dict) -> dict:
             _log(f"未配置可用于自动刮削的数据源：{code}")
             return {"success": False, "filepath": filepath, "code": code,
                     "error": "未配置可用于自动刮削的数据源"}
-        _log(f"搜索元数据：{code}（来源 {' → '.join(source_order)}，代理 {'有' if proxy else '无'}）")
-        results = []
+        cached = await cached_scrape_detail(code, source_order)
+        results = [cached] if cached else []
+        if cached:
+            _log(f"按番号复用详情缓存：{code} ← {cached.get('source', '')}")
+        else:
+            _log(f"搜索元数据：{code}（来源 {' → '.join(source_order)}，代理 {'有' if proxy else '无'}）")
         for source in source_order:
+            if results:
+                break
             diagnosis = {}
             rows, source_status = await search_source_status(
                 code, SEARCH_MODE_CODE, source, proxy=proxy, max_results=5,

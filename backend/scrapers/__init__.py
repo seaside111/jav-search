@@ -187,21 +187,25 @@ async def search(
     proxy: Optional[str] = None,
     sources: list[str] = None,
     max_results: int = 300,
+    *, interactive: bool = False,
 ) -> list[dict]:
     """统一列表搜索入口（仅抓列表页，速度快）"""
     if not sources:
         sources = ["javbus", "javdb"]
 
-    tasks, labels = [], []
-    for src in sources:
+    tasks = []
+    app = interactive and javdb.app_enabled()
+    # Library/actor lookups must never spend a user's App session. For an
+    # interactive search the all-zone query already includes FC2 matches.
+    for src in dict.fromkeys(sources):
         mod = SOURCE_MODULES.get(src)
         if not mod:
             continue
-        timeout = _PER_SOURCE_TIMEOUT
-        if src in ("javdb", "fc2") and javdb.app_enabled():
-            timeout += LATEST_APP_TIMEOUT
-        tasks.append(_run_source(src, mod.search_list(query, mode, proxy, max_results), timeout))
-        labels.append(src)
+        if app and src == "fc2" and "javdb" in sources and mode != SEARCH_MODE_ACTOR:
+            continue
+        options = {"allow_app": True} if src in ("fc2", "javdb") and interactive else {}
+        tasks.append(_run_source(src, mod.search_list(query, mode, proxy, max_results, **options),
+                                 _PER_SOURCE_TIMEOUT))
 
     paired = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -238,8 +242,6 @@ async def search_source_status(query: str, mode: str, source: str,
         return [], "invalid"
     timeout = (_PER_SOURCE_TIMEOUT_DETAIL
                if source in _FLARESOLVERR_SOURCES else _PER_SOURCE_TIMEOUT)
-    if source in ("javdb", "fc2") and javdb.app_enabled():
-        timeout += LATEST_APP_TIMEOUT
     lookup_limit = (max(max_results, _CODE_LOOKUP_FIRST)
                     if mode == SEARCH_MODE_CODE else max_results)
     lookup_limit = min(lookup_limit, _CODE_LOOKUP_MAX) if mode == SEARCH_MODE_CODE else lookup_limit
@@ -270,6 +272,11 @@ async def search_source_status(query: str, mode: str, source: str,
                                    exact_count=len(exact), status=status)
             if not exact and rows and status == "ok":
                 status = "no_exact"
+            # JavBus and dedicated FC2 code lookups can already return complete
+            # web details, so they may never pass through enrich() to be cached.
+            for row in exact[:max_results]:
+                if row.get("detail_loaded") and row.get("url"):
+                    _detailcache.put(row["url"], row)
             return exact[:max_results], status
         if diagnostics is not None:
             diagnostics.update(raw_count=len(rows) if isinstance(rows, list) else 0,
@@ -295,9 +302,49 @@ _FLARESOLVERR_GATE = asyncio.Semaphore(1)
 _FLARESOLVERR_SOURCES = ("javdb", "fc2")
 
 
+def _usable_javbus_cache(detail: Optional[dict]) -> bool:
+    # Older entries may lack actor portraits or predate samples and magnets.
+    return bool(detail and detail.get("_javbus_extras_checked") and (
+        not detail.get("actors") or any((actor.get("avatar") or "").startswith("http")
+                                        for actor in detail["actors"])))
+
+
+async def cached_scrape_detail(code: str, sources: list[str]) -> Optional[dict]:
+    """Look up fully loaded metadata without making any upstream requests."""
+    from copy import deepcopy
+
+    urls = await asyncio.to_thread(_detailcache.urls_for_code, code)
+    if not urls:
+        return None
+    session = load_session() if "javdb" in sources or "fc2" in sources else None
+    wanted = _normalize_code(code)
+    matches = {}
+    for url in urls:
+        keys = [url]
+        if session and re.fullmatch(r"https?://(?:www\.)?javdb\.com/v/[a-zA-Z0-9]+(?:[?#].*)?", url):
+            keys.insert(0, javdb.app_cache_key(session, url))
+        for key in keys:
+            row = _detailcache.get(key)
+            if not isinstance(row, dict) or not row.get("detail_loaded") or not row.get("title"):
+                continue
+            if row.get("url") != url or not isinstance(row.get("code"), str) or _normalize_code(row["code"]) != wanted:
+                continue
+            source = str(row.get("source") or "").lower()
+            if source == dmm.SOURCE.lower():
+                source = "dmm"
+            if source == "javbus" and not _usable_javbus_cache(row):
+                continue
+            if source == "javdb" and fc2_number(code):
+                source = "fc2"
+            if source in sources:
+                matches.setdefault(source, row)
+                break
+    return next((deepcopy(matches[src]) for src in sources if src in matches), None)
+
+
 async def enrich(items: list[dict], proxy: Optional[str] = None,
                  concurrency: int = 10, per_timeout: float = 9.0,
-                 with_status: bool = False, app_only: bool = False) -> list:
+                 with_status: bool = False, interactive: bool = False) -> list:
     """
     按需抓取详情。items 为待补全的条目（需含 url + source），
     返回与输入等长、顺序一致的详情列表（失败/超时项为 None）。
@@ -319,13 +366,16 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
         from ._fsgate import auto_endpoint as _fs_auto
         _cfg = load_config()
         prefer_javdb_app = _cfg.get("javdb_app_enabled") is True
-        flaresolverr_on = not app_only and bool((_cfg.get("javdb_flaresolverr_url") or "").strip()
+        flaresolverr_on = bool((_cfg.get("javdb_flaresolverr_url") or "").strip()
                                or (_cfg.get("fc2_flaresolverr_url") or "").strip()
                                or _fs_auto())
     except Exception:
         pass
 
-    session = load_session() if prefer_javdb_app else None
+    # A saved session scopes local cache entries even if browsing was turned off.
+    # Only a single explicit foreground action may fetch a missing App detail.
+    session = load_session() if (prefer_javdb_app or not interactive) and any(
+        (item.get("source") or "").lower() == "javdb" for item in items) else None
 
     async def one(item):
         def result(value, status):
@@ -346,12 +396,12 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
         mod = SOURCE_MODULES.get(source) or DETAIL_FALLBACK_MODULES.get(source)
         if not mod or not url:
             return result(None, "invalid")
-        if source == "javdb" and prefer_javdb_app:
+        if source == "javdb" and (prefer_javdb_app or not interactive):
             app_detail = None
             if session:
-                app_cache_key = f"javdb-app:v3:{session.cache_key}:{url}"
+                app_cache_key = javdb.app_cache_key(session, url)
                 app_detail = _detailcache.get(app_cache_key)
-                if not identity_ok(app_detail):
+                if not identity_ok(app_detail) and interactive and len(items) == 1:
                     async with sem:
                         app_detail = await javdb.fetch_app_detail(url, session)
                     if identity_ok(app_detail):
@@ -362,23 +412,15 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
                     app_detail = {**web_detail, **{key: value for key, value in app_detail.items()
                                                   if value or not web_detail.get(key)}}
                 return result(app_detail, "ok")
-        if app_only:
-            return result(None, "app_unavailable")
+            if interactive:
+                return result(None, "app_unavailable")
+            # A background cache miss follows the original web/FC2 path below.
         if source == "javdb" and (num := fc2_number(item.get("code", ""))):
             source, mod, url = "fc2", fc2, f"{fc2.FC2_BASE}/articles/{num}"
         # 缓存命中即直接返回——前台预抓/点开详情/刮削回源共用这份缓存，
         # 「后台已抓过的内容刮削直接拿，没抓过才真去抓」。
         cached = _detailcache.get(url)
-        # 旧版 JavBus 解析器能读演员名却读不到头像，这种不完整结果曾被缓存 7 天。
-        # 对 JavBus 自动绕过“有演员但全部无头像”的旧缓存，升级后即可自行修复，
-        # 无需用户进入容器手工删除 /config/detailcache。
-        if (cached is not None and source == "javbus" and cached.get("actors")
-                and not any((actor.get("avatar") or "").startswith("http")
-                            for actor in cached.get("actors") or [])):
-            cached = None
-        # Old JavBus detail-cache entries predate native sample/magnet support.
-        if (cached is not None and source == "javbus"
-                and not cached.get("_javbus_extras_checked")):
+        if source == "javbus" and not _usable_javbus_cache(cached):
             cached = None
         if cached is not None:
             if identity_ok(cached):

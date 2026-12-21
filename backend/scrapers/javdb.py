@@ -182,7 +182,7 @@ def _app_row(movie: dict, zone: str = "") -> Optional[dict]:
     title = _app_text(movie.get("title")) or _app_text(movie.get("origin_title"))
     cover = _app_image(movie.get("cover_url"))
     thumb = _app_image(movie.get("thumb_url"))
-    if not re.fullmatch(r"[a-zA-Z0-9]+", movie_id) or not code or not title or not (cover or thumb):
+    if not re.fullmatch(r"[a-zA-Z0-9]{1,32}", movie_id) or not code or not title:
         return None
     fc2_num = javdb_app.fc2_number(code)
     if fc2_num:
@@ -192,10 +192,10 @@ def _app_row(movie: dict, zone: str = "") -> Optional[dict]:
     crack_model = movie.get("crack_model")
     row = {
         "source": SOURCE, "url": f"{JAVDB_BASE}/v/{movie_id}", "code": code, "title": title,
-        "cover": cover or _hi_res_cover(thumb), "cover_thumb": thumb,
+        "cover": cover or (_hi_res_cover(thumb) if thumb else ""), "cover_thumb": thumb,
         "release_date": _app_text(movie.get("release_date")),
         "javdb_updated_at": _app_text(movie.get("updated_at"))[:10],
-        "javdb_zone": zone or javdb_app.movie_zone(movie) or movie.get("_verified_zone", ""),
+        "javdb_zone": zone or javdb_app.movie_zone(movie),
         "javdb_preview_id": movie_id if movie.get("has_preview_video") is True else "",
         "javdb_preview_status": "available" if movie.get("has_preview_video") is True else "",
         "javdb_ltx_playable": (movie.get("can_play") is True and isinstance(crack_model, dict)
@@ -206,6 +206,63 @@ def _app_row(movie: dict, zone: str = "") -> Optional[dict]:
     if fc2_num:
         row["sources"] = ["FC2", SOURCE]
     return row
+
+
+def app_cache_key(session: javdb_app.Session, url: str) -> str:
+    match = re.fullmatch(r"https?://(?:www\.)?javdb\.com/v/([a-zA-Z0-9]+)(?:[?#].*)?", url)
+    if match:
+        url = f"{JAVDB_BASE}/v/{match.group(1)}"
+    return f"javdb-app:v3:{session.cache_key}:{url}"
+
+
+async def load_app_magnets(movie_id: str) -> dict:
+    """Only continue a validated App detail, never initiate a lookup from a list ID."""
+    from . import _detailcache
+    if not re.fullmatch(r"[a-zA-Z0-9]{1,32}", movie_id):
+        return {"status": "invalid"}
+    session = javdb_app.load_session()
+    if not session:
+        return {"status": "login_required"}
+    url = f"{JAVDB_BASE}/v/{movie_id}"
+    key = app_cache_key(session, url)
+    detail = _detailcache.get(key)
+    if not detail or detail.get("url") != url or not detail.get("detail_loaded"):
+        return {"status": "detail_required"}
+    if not detail.get("javdb_magnets_pending"):
+        return {"status": "ok", "magnets": detail.get("magnets", [])}
+    result = await asyncio.to_thread(javdb_app.fetch_magnets, session, movie_id)
+    status = result.get("status")
+    items = result.get("magnets")
+    if status != "ok":
+        return {"status": "session_expired" if status == "auth_required" else status or "unavailable"}
+    if not isinstance(items, list):
+        return {"status": "unavailable"}
+    resources = app_magnets(items, detail["code"])
+    if items and not resources:
+        return {"status": "unavailable"}
+    _detailcache.put(key, {**detail, "javdb_magnets_pending": False, "magnets": resources,
+                           "has_magnet": bool(resources), "has_ltx_magnet": any(r["is_ltx"] for r in resources)})
+    return {"status": "ok", "magnets": resources}
+
+
+def app_magnets(magnets: list, code: str = "JavDB") -> list[dict]:
+    resources = []
+    for item in magnets:
+        info_hash = _app_text(item.get("hash")) if isinstance(item, dict) else ""
+        if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[A-Z2-7]{32})", info_hash):
+            continue
+        size = item.get("size")
+        name = _app_text(item.get("name")) or _app_text(item.get("title"))
+        resources.append({
+            "name": name or code,
+            "link": f"magnet:?xt=urn:btih:{info_hash}",
+            "size": f"{size} MB" if type(size) in (int, float) else _app_text(size),
+            "date": _app_text(item.get("created_at"))[:10],
+            "hd": item.get("hd") in (True, 1, "true", "1"),
+            "subtitle": item.get("cnsub") in (True, 1, "true", "1"),
+            "is_ltx": bool(_LTX_MAGNET_NAME.search(name)),
+        })
+    return resources
 
 
 async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dict]:
@@ -220,7 +277,7 @@ async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dic
 
     actors = movie.get("actors")
     tags = movie.get("tags")
-    magnets = movie.get("magnets")
+    magnets = movie.get("magnets") or []
     if not isinstance(magnets, list) or any(value is not None and not isinstance(value, list) for value in (actors, tags)):
         return None
     preview_images = movie.get("preview_images")
@@ -231,28 +288,8 @@ async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dic
         for item in (preview_images or []) if isinstance(item, dict)
     ]
     samples = list(dict.fromkeys(url for url in samples if url))[:30]
-    if movie.get("has_preview_images") is True and not samples:
-        return None
 
-    resources = []
-    for item in magnets:
-        info_hash = _app_text(item.get("hash")) if isinstance(item, dict) else ""
-        if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[A-Z2-7]{32})", info_hash):
-            continue
-        size = item.get("size")
-        name = _app_text(item.get("name")) or _app_text(item.get("title"))
-        resources.append({
-            "name": name or row["code"],
-            "link": f"magnet:?xt=urn:btih:{info_hash}",
-            "size": f"{size} MB" if type(size) in (int, float) else _app_text(size),
-            "date": _app_text(item.get("created_at"))[:10],
-            "hd": item.get("hd") in (True, 1, "true", "1"),
-            "subtitle": item.get("cnsub") in (True, 1, "true", "1"),
-            "is_ltx": bool(_LTX_MAGNET_NAME.search(name)),
-        })
-    if (magnets or row["has_magnet"]) and not resources:
-        return None
-
+    resources = app_magnets(magnets, row["code"])
     duration = movie.get("duration")
     preview_url = movie.get("preview_video_url")
     if javdb_app.valid_preview_url(preview_url):
@@ -262,8 +299,6 @@ async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dic
         row["javdb_preview_status"] = "unavailable" if preview_url else "missing"
     actor_rows = [{"name": _app_text(item.get("name")), "avatar": _app_image(item.get("avatar_url"))}
                   for item in (actors or []) if isinstance(item, dict) and _app_text(item.get("name"))]
-    if actors and not actor_rows:
-        return None
     row.update({
         "duration": f"{duration} 分钟" if type(duration) is int and duration > 0 else _app_text(duration),
         "director": _app_text(movie.get("director_name")),
@@ -276,7 +311,8 @@ async def fetch_app_detail(url: str, session: javdb_app.Session) -> Optional[dic
                  if (name := _app_text(item.get("name") if isinstance(item, dict) else item))],
         "samples": samples,
         "magnets": resources,
-        "has_magnet": bool(resources),
+        "has_magnet": row["has_magnet"] or bool(resources),
+        "javdb_magnets_pending": not resources and str(movie.get("magnets_count")) != "0",
         "has_ltx_magnet": any(item["is_ltx"] for item in resources),
         "description": next((_app_text(movie.get(key)) for key in ("description", "summary", "synopsis")
                              if _app_text(movie.get(key))), ""),
@@ -570,30 +606,30 @@ async def _fetch_list_only(list_url_builder, proxy, max_results, max_pages=20,
 # ──────────────────────────────────────────────
 # 列表级搜索
 # ──────────────────────────────────────────────
-async def search_list(query: str, mode: str, proxy: Optional[str] = None, max_results: int = 300) -> list[dict]:
-    rows, _ = await search_list_status(query, mode, proxy, max_results)
+async def search_list(query: str, mode: str, proxy: Optional[str] = None, max_results: int = 300,
+                      *, allow_app: bool = False) -> list[dict]:
+    rows, _ = await search_list_status(query, mode, proxy, max_results, allow_app=allow_app)
     return rows
 
 
 async def search_list_status(query: str, mode: str, proxy: Optional[str] = None,
-                             max_results: int = 300) -> tuple[list[dict], str]:
+                             max_results: int = 300, *, allow_app: bool = False) -> tuple[list[dict], str]:
     """Return list results and the source status needed by the monitor."""
-    if mode != "actor" and app_enabled():
-        limit = min(max_results, 40) if mode == "code" else max_results
-        movies = await asyncio.to_thread(javdb_app.fetch_search, query, limit)
+    use_app = allow_app and app_enabled()
+    if mode != "actor" and use_app:
+        num = javdb_app.fc2_number(query)
+        movies = await asyncio.to_thread(javdb_app.fetch_search, f"FC2-{num}" if num else query, max_results,
+                                         zone="fc2" if num else "all")
         rows = [row for movie in movies if (row := _app_row(movie))]
         if mode == "code":
-            normalized = _app_code_key(query)
+            normalized = _app_code_key(f"FC2-PPV-{num}" if num else query)
             rows = [row for row in rows if _app_code_key(row["code"]) == normalized]
-            if len(rows) == 1:
-                return rows, "ok"
-        elif rows and len(rows) == len(movies):
-            return rows, "ok"
+        return rows, "ok"
     f = "actor" if mode == "actor" else "all"
     search_base = f"{JAVDB_BASE}/search?q={query}&f={f}"
     return await _fetch_list_only(
         lambda page: search_base if page == 1 else f"{search_base}&page={page}",
-        proxy, max_results, max_pages=2 if mode == "code" else 20,
+        proxy, max_results, max_pages=1 if use_app else (2 if mode == "code" else 20),
         priority=PRIO_SEARCH, with_status=True)
 
 
@@ -604,6 +640,8 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40, *, diag
     if max_results <= 0:
         return []
     prefer_app = app_enabled()
+    if prefer_app:
+        max_results = min(max_results, javdb_app.APP_PAGE_SIZE)
     mixed = max_results > 1 and _runtime_options().get("latest_mixed")
     zones = ("censored", "uncensored") if mixed else ("censored",)
     per_zone = {zone: {"app": "unavailable" if prefer_app else "disabled"} for zone in zones}
@@ -618,8 +656,8 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40, *, diag
             diagnostics.update(requested=max_results, returned=len(rows), zones=per_zone)
         return rows
 
-    # Keep one page available from each zone when the other zone is unavailable.
-    first_page = min(max_results, 40)
+    # Split the App budget between the selected zones. Never fill a short page.
+    first_page = 0 if prefer_app else min(max_results, 40)
     coded, uncoded = await asyncio.gather(
         asyncio.wait_for(
             load("censored", max(first_page, (max_results + 1) // 2)),
@@ -650,9 +688,8 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40, *, diag
 async def _latest_for_zone(zone: str, proxy: Optional[str], max_results: int,
                            prefer_app: bool, *, diagnostics: dict | None = None) -> list[dict]:
     app_args = {"diagnostics": diagnostics} if diagnostics is not None else {}
-    app_rows = await fetch_app_latest(zone, max_results, **app_args) if prefer_app else []
-    if len(app_rows) >= max_results:
-        return app_rows
+    if prefer_app:
+        return await fetch_app_latest(zone, max_results, **app_args)
     pages = max(3, min(max_results // 28 + 2, 8))
     deadline = monotonic() + (_MIXED_ZONE_TIMEOUT - javdb_app.LATEST_APP_TIMEOUT - 2)
     if diagnostics is not None:
@@ -670,12 +707,7 @@ async def _latest_for_zone(zone: str, proxy: Optional[str], max_results: int,
         items = await _fetch_list_only(
             lambda p: JAVDB_BASE + ("" if p == 1 else f"/?page={p}"),
             proxy, max_results, max_pages=pages, priority=PRIO_LATEST, reuse_connection=True, deadline=deadline)
-    if not app_rows:
-        return items
-    combined = {_app_code_key(row["code"]) or row["url"]: row for row in app_rows}
-    for row in items:
-        combined.setdefault(_app_code_key(row.get("code", "")) or row.get("url", ""), row)
-    return list(combined.values())[:max_results]
+    return items
 
 
 async def fetch_app_latest(zone: str, max_results: int, *, diagnostics: dict | None = None,
