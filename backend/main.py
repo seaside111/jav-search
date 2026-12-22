@@ -47,8 +47,8 @@ _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.8"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.8"
+    _IMAGE_VERSION = "1.4.7.9"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.9"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -251,6 +251,7 @@ class ConfigUpdateRequest(BaseModel):
     javdb_cookie: Optional[str] = None
     javdb_prefetch_extras: Optional[bool] = None
     javdb_app_enabled: Optional[bool] = None
+    javdb_app_latest_sort: Optional[Literal["update", "release"]] = None
     # V1.4.3 FC2 数据源
     fc2_flaresolverr_url: Optional[str] = None
     fc2_flaresolverr_use_proxy: Optional[bool] = None
@@ -837,7 +838,7 @@ async def api_fc2_seeds():
 
 @app.get("/api/latest")
 async def api_latest(source: str = Query(None, description="只抓单个来源（用于首页边抓边显示）"),
-                     zone: Optional[str] = None, page: int = 1):
+                     zone: Optional[str] = None, page: int = 1, seed_numbers: str = ""):
     """
     首页最新片源（未搜索时展示）。来源/数量取自配置。
     - 指定 zone：只取 JavDB App 指定分区的一页，独立 FC2 来源仅支持 fc2 分区。
@@ -859,8 +860,14 @@ async def api_latest(source: str = Query(None, description="只抓单个来源�
             raise HTTPException(status_code=400, detail="请检查 App API、首页来源、分区和页码")
         diagnostics = {}
         rows = await javdb_scraper.fetch_app_latest(zone, APP_PAGE_SIZE, page=page, diagnostics=diagnostics)
+        # Seed numbers are local cache hints, never part of the upstream query or its cache key.
+        metadata = {}
+        if (zone == "fc2" and page > 1 and seed_numbers and config.get("fc2_latest_use_sukebei", True)
+                and config.get("fc2_missav_enabled", True)):
+            metadata = fc2_scraper.cached_seed_metadata(seed_numbers)
         return {"success": diagnostics.get("app") == "ready", "source": source, "zone": zone,
                 "page": page, "results": rows, "total": len(rows), "app": diagnostics.get("app"),
+                **({"seed_metadata": metadata} if metadata else {}),
                 "has_more": bool(rows and diagnostics.get("has_more"))}
 
     # 单来源模式：校验来源在启用列表内，只抓这一个（不合并）

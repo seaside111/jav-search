@@ -180,9 +180,13 @@ def verify_fc2_limit(browser):
             page.locator('button[onclick="openSettings()"]').click()
             limit = page.locator("#cfgLatestFc2")
             prefer_app = page.locator("#cfgJavdbAppEnabled")
+            sort = page.locator("#cfgJavdbAppLatestSort")
+            expect(sort).to_be_disabled()
+            expect(sort).to_have_value("update")
             expect(limit).to_have_value("60")
             expect(limit).to_have_attribute("max", "100")
             prefer_app.check()
+            expect(sort).to_be_enabled()
             expect(limit).to_be_disabled()
             expect(limit).to_have_value("60")
             expect(page.locator("#cfgLatestJavdbMixed")).to_be_disabled()
@@ -196,6 +200,63 @@ def verify_fc2_limit(browser):
             with page.expect_response(lambda r: "/api/latest?source=fc2" in r.url):
                 page.locator('button[onclick="saveSettings()"]').click()
             assert config["latest_limits"]["fc2"] == 100
+        finally:
+            page.close()
+
+
+def verify_home_sort(browser):
+    config = {"show_latest": True, "sources": ["javdb"], "javdb_app_enabled": True,
+              "javdb_app_session_saved": True, "fc2_latest_use_sukebei": False}
+    zones = ["uncensored", "censored", "fc2"]
+    calls = []
+    with fixture() as (base, _):
+        page = browser.new_page()
+
+        def handle(route):
+            request = route.request
+            uri = urlsplit(request.url)
+            if not request.url.startswith(base):
+                route.abort()
+            elif uri.path == "/api/config":
+                if request.method == "POST":
+                    config.update(request.post_data_json)
+                    route.fulfill(json={"success": True})
+                else:
+                    route.fulfill(json=config)
+            elif uri.path == "/api/latest":
+                params = parse_qs(uri.query)
+                zone, number = params["zone"][0], int(params["page"][0])
+                order = config.get("javdb_app_latest_sort", "update")
+                calls.append((order, zone, number))
+                row = {"source": "JavDB", "code": f"{order}-{zone}", "title": "Fixture"}
+                route.fulfill(json={"success": True, "results": [row], "has_more": False,
+                                    "zone": zone, "page": number, "app": "ready"})
+            else:
+                route.continue_()
+
+        try:
+            page.route("**/*", handle)
+            page.goto(base)
+            cards = page.locator(".card-code")
+            expect(cards).to_have_text([f"update-{z}" for z in zones])
+            settings = page.locator('button[onclick="openSettings()"]')
+            settings.click()
+            sort = page.locator("#cfgJavdbAppLatestSort")
+            expect(sort).to_have_value("update")
+            sort.select_option("release")
+            page.locator('button[onclick="saveSettings()"]').click()
+            expect(cards).to_have_text([f"release-{z}" for z in zones])
+            assert config["javdb_app_latest_sort"] == "release"
+            page.reload()
+            expect(page.locator("#statusText")).to_contain_text("缓存")
+            expect(cards).to_have_text([f"release-{z}" for z in zones])
+            settings.click()
+            expect(sort).to_have_value("release")
+            # A changed setting from another client invalidates the saved list.
+            config["javdb_app_latest_sort"] = "update"
+            page.reload()
+            expect(cards).to_have_text([f"update-{z}" for z in zones])
+            assert calls == [(order, z, 1) for order in ("update", "release", "update") for z in zones]
         finally:
             page.close()
 
@@ -274,8 +335,9 @@ def verify_fc2_number_order(browser, seeds_enabled):
     config = {"show_latest": True, "sources": ["fc2"], "fc2_latest_use_sukebei": seeds_enabled,
               "javdb_app_enabled": True, "javdb_app_session_saved": True}
     first = [5002405, 5002603, *range(5002410, 5002428)]
-    second = [5002301, 5002613, 5002405]
-    seeds = [5002603, 5002609, 999999] if seeds_enabled else []
+    second = [5002301, 5002613, 5002405, *range(5002302, 5002319)]
+    third = [5002701, 5002202, 5002301, 5002406]
+    seeds = [5002603, 5002609, 999999, *range(5002406, 5002410), *range(5002180, 5002202)] if seeds_enabled else []
     with fixture() as (base, _):
         page = browser.new_page()
         calls, errors = [], []
@@ -294,12 +356,16 @@ def verify_fc2_number_order(browser, seeds_enabled):
                     {"code": f"FC2-{n}", "source": "FC2", "title": "Seed", "fc2_seed": True,
                      "url": f"https://fc2ppvdb.com/articles/{n}"} for n in seeds]})
             elif uri.path == "/api/latest":
-                number = int(parse_qs(uri.query)["page"][0])
+                params = parse_qs(uri.query)
+                number = int(params["page"][0])
                 calls.append(number)
+                metadata = {}
+                if "5002408" in params.get("seed_numbers", [""])[0].split(","):
+                    metadata["5002408"] = {"title": "Warmed MissAV title"}
                 rows = [{"code": f"FC2-PPV-{n}", "source": "JavDB", "title": "App",
-                         "url": f"https://javdb.com/v/Test{n}"} for n in (first if number == 1 else second)]
+                         "url": f"https://javdb.com/v/Test{n}"} for n in {1: first, 2: second, 3: third}.get(number, [])]
                 route.fulfill(json={"success": True, "zone": "fc2", "app": "ready", "page": number,
-                                    "has_more": number == 1, "results": rows})
+                                    "has_more": number < 3, "results": rows, "seed_metadata": metadata})
             elif uri.path == "/api/details" and request.post_data_json["items"][0]["source"] == "FC2":
                 seed = request.post_data_json["items"][0]
                 route.fulfill(json={"success": True, "results": [{**seed, "title": "MissAV", "detail_loaded": True}]})
@@ -324,19 +390,61 @@ def verify_fc2_number_order(browser, seeds_enabled):
                 page.evaluate("openDetail(pageIndices(1)[0])")
                 expect(page.locator("#detailContent")).to_contain_text("MissAV")
                 page.evaluate("closeDetail()")
-                next_btn.click()
-                assert visible() == initial[20:]
             assert sorted(calls, key=str) == ([1, "seeds"] if seeds_enabled else [1])
-            with page.expect_response("**/api/latest?source=fc2&zone=fc2&page=2"):
+            with page.expect_response("**/api/latest?source=fc2&zone=fc2&page=2*"):
                 page.evaluate("gotoPage(currentPage+1); gotoPage(currentPage+1)")
-            expect(page.locator("#pagination button", has_text="已到末页")).to_be_disabled()
-            assert visible() == [5002613, 5002301]
+            pool = sorted((set(initial) | set(second)) - set(initial[:20]), reverse=True)
+            expect(page.locator(".card-code").first).to_have_text("FC2-PPV-5002613")
+            assert visible() == pool[:20]
+            if seeds_enabled:
+                assert page.evaluate("currentResults.find(r => r.code.endsWith('2408')).title") == "Warmed MissAV title"
+            page.reload()
+            expect(page.locator("#statusText")).to_contain_text("缓存")
+            assert visible() == pool[:20]
             page.evaluate("gotoPage(1)")
             assert visible() == initial[:20]
-            page.reload()
-            expect(page.locator(".card")).to_have_count(20)
+            next_btn.click()
+            assert visible() == pool[:20]
+            with page.expect_response("**/api/latest?source=fc2&zone=fc2&page=3*"):
+                next_btn.click()
+            last = sorted((set(pool) | set(third)) - set(pool[:20]) - set(initial[:20]), reverse=True)
+            expect(page.locator(".card-code").first).to_have_text("FC2-PPV-5002701")
+            assert visible() == last[:20]
+            if seeds_enabled:
+                assert 5002301 in last[:20]  # Deferred from App page two.
+                next_btn.click()
+                assert visible() == last[20:]  # No fourth API page after a short response.
+            expect(page.locator("#pagination button", has_text="已到末页")).to_be_disabled()
+            page.evaluate("gotoPage(2)")
+            assert visible() == pool[:20]
+            page.evaluate("gotoPage(1)")
             assert visible() == initial[:20]
-            assert sorted(calls, key=str) == ([1, 2, "seeds"] if seeds_enabled else [1, 2])
+            assert sorted(calls, key=str) == ([1, 2, 3, "seeds"] if seeds_enabled else [1, 2, 3])
+            if seeds_enabled:
+                # A failed page must not spend the carryover. Only a deliberate retry
+                # can repeat the request, and a paused session can still read local rows.
+                page.evaluate("loadLatest()")
+                page.locator("#sourceFilter button", has_text="JavDB FC2").click()
+                calls.clear()
+
+                def fail_page(route):
+                    index = int(parse_qs(urlsplit(route.request.url).query)["page"][0])
+                    calls.append(index)
+                    status = "unavailable" if len(calls) == 1 else "access_restricted"
+                    route.fulfill(json={"success": False, "zone": "fc2", "app": status,
+                                        "page": index, "results": []})
+
+                page.route("**/api/latest?source=fc2&zone=fc2&page=*", fail_page)
+                next_btn.click()
+                retry = page.locator("#pagination button", has_text="重试下一页")
+                expect(retry).to_be_enabled()
+                assert calls == [2] and visible() == initial[:20]
+                retry.click()
+                expect(page.locator("#pagination .pg-info")).to_contain_text("第 2 页")
+                assert visible() == initial[20:40]
+                next_btn.click()
+                expect(page.locator("#pagination button", has_text="已暂停")).to_be_disabled()
+                assert visible() == initial[40:] and calls == [2, 2]
             assert not errors, errors
         finally:
             page.close()
@@ -527,11 +635,13 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
+            verify_home_sort(browser)
+            print("PASS default update order, release preference, refresh and cache isolation")
             verify_search_sources(browser)
             print("PASS enabled search sources, channel persistence, detail routing and responsive layout")
             for seeds_enabled in (False, True):
                 verify_fc2_number_order(browser, seeds_enabled)
-                print(f"PASS FC2 page-local numeric order, stable earlier pages and request count, seeds={seeds_enabled}")
+                print(f"PASS FC2 mixed paging, carryover, stable earlier pages and request count, seeds={seeds_enabled}")
             for open_before_javdb in (False, True):
                 run(browser, open_before_javdb)
                 print(f"PASS DMM first, open before JavDB: {open_before_javdb}")

@@ -30,6 +30,7 @@ type request struct {
 	DevicePath string `json:"device_path"`
 	Proxy      string `json:"proxy"`
 	Zone       string `json:"zone"`
+	SortBy     string `json:"sort_by"`
 	Page       int    `json:"page"`
 	Limit      int    `json:"limit"`
 	Query      string `json:"query"`
@@ -193,8 +194,12 @@ func send(req request) response {
 		}
 		return response{"status": "ok"}
 	case "browse":
+		sortBy := "update"
+		if req.SortBy == api.SortReleaseDate {
+			sortBy = api.SortReleaseDate
+		}
 		result, err := client.Browse(ctx, api.BrowseQuery{
-			Zone: req.Zone, Page: req.Page, Limit: req.Limit, Sort: api.SortReleaseDate, Order: api.OrderDescending,
+			Zone: req.Zone, Page: req.Page, Limit: req.Limit, Sort: sortBy, Order: api.OrderDescending,
 		})
 		if err != nil {
 			return failed(err)

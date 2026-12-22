@@ -142,27 +142,32 @@ func TestDeviceAndCaptchaLogin(t *testing.T) {
 
 func TestBrowseOrderAndRequestCount(t *testing.T) {
 	for _, zone := range []string{"fc2", "censored", "uncensored"} {
-		t.Run(zone, func(t *testing.T) {
-			var calls atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v2/devices" {
-					io.WriteString(w, `{"success":1,"data":{"device_id":"device","device_secret":"test"}}`)
-					return
+		for _, tc := range []struct{ input, want string }{
+			{"", "update"}, {"update", "update"}, {"release", "release"}, {"unknown", "update"},
+		} {
+			t.Run(zone+"/"+tc.input, func(t *testing.T) {
+				var calls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/api/v2/devices" {
+						io.WriteString(w, `{"success":1,"data":{"device_id":"device","device_secret":"test"}}`)
+						return
+					}
+					calls.Add(1)
+					if r.URL.Path != "/api/v1/movies/tags" || r.FormValue("sort_by") != tc.want ||
+						r.FormValue("order_by") != "desc" || r.FormValue("page") != "2" || r.FormValue("limit") != "20" {
+						t.Errorf("unexpected list request: %s", r.URL)
+					}
+					io.WriteString(w, `{"success":1,"data":{"movies":[]}}`)
+				}))
+				defer server.Close()
+				res := send(request{Host: server.URL, DevicePath: filepath.Join(t.TempDir(), "device.json"),
+					Operation: "browse", DeviceID: "uuid", Token: "saved", Zone: zone, SortBy: tc.input,
+					Page: 2, Limit: 20, TimeoutMS: 3000})
+				if res["status"] != "ok" || calls.Load() != 1 {
+					t.Fatalf("status %v, list requests %d", res["status"], calls.Load())
 				}
-				calls.Add(1)
-				if r.URL.Path != "/api/v1/movies/tags" || r.FormValue("sort_by") != "release" ||
-					r.FormValue("order_by") != "desc" || r.FormValue("page") != "2" || r.FormValue("limit") != "20" {
-					t.Errorf("unexpected list request: %s", r.URL)
-				}
-				io.WriteString(w, `{"success":1,"data":{"movies":[]}}`)
-			}))
-			defer server.Close()
-			res := send(request{Host: server.URL, DevicePath: filepath.Join(t.TempDir(), "device.json"),
-				Operation: "browse", DeviceID: "uuid", Token: "saved", Zone: zone, Page: 2, Limit: 20, TimeoutMS: 3000})
-			if res["status"] != "ok" || calls.Load() != 1 {
-				t.Fatalf("status %v, list requests %d", res["status"], calls.Load())
-			}
-		})
+			})
+		}
 	}
 }
 

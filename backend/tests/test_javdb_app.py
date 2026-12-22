@@ -294,6 +294,37 @@ class AppRequestBudgetTests(unittest.IsolatedAsyncioTestCase):
                           for c in self.client.call_args_list], [
             ("browse", "uncensored", 1, 20), ("browse", "censored", 1, 20), ("browse", "uncensored", 2, 20)])
 
+    async def test_home_sort_separates_cache_for_first_and_later_pages(self):
+        import main
+        self.client.return_value = {"status": "ok", "movies": [MOVIE]}
+        for order in (None, "release", "update", "release"):
+            if order:
+                self.config["javdb_app_latest_sort"] = order
+            for page in (1, 2):
+                self.assertTrue((await main.api_latest("javdb", "censored", page))["success"])
+        self.assertEqual([(c.args[0], c.kwargs["sort_by"], c.kwargs["page"], c.kwargs["limit"])
+                          for c in self.client.call_args_list],
+                         [("browse", order, page, 20) for order in ("update", "release") for page in (1, 2)])
+
+    async def test_pending_seed_metadata_uses_only_local_cache_and_reuses_api_page(self):
+        import main
+        self.client.return_value = {"status": "ok", "movies": [{**MOVIE, "number": "FC2-1234567"}]}
+        cache = {"5002408": {"title": "Warmed", "cover": "cover.jpg", "samples": ["sample.jpg"]}}
+        with (patch.object(fc2, "_LIST_ENRICH_CACHE", cache),
+              patch.object(fc2._missav, "fetch_fc2") as missav,
+              patch.object(fc2._sukebei, "fetch_fc2_latest") as seeds):
+            batch = await main.api_latest("javdb", "fc2", 2, seed_numbers="5002408,5002409,bad")
+            self.assertEqual(batch["seed_metadata"], {"5002408": {"title": "Warmed", "cover": "cover.jpg"}})
+            self.assertEqual(batch["total"], 1)
+            self.assertNotIn("seed_metadata", await main.api_latest("javdb", "fc2", 2, seed_numbers="5002409"))
+            self.config["fc2_missav_enabled"] = False
+            self.assertNotIn("seed_metadata", await main.api_latest("javdb", "fc2", 2, seed_numbers="5002408"))
+            missav.assert_not_awaited()
+            seeds.assert_not_awaited()
+            self.client.assert_called_once()
+            self.assertEqual(self.client.call_args.kwargs["page"], 2)
+            self.assertNotIn("seed_numbers", self.client.call_args.kwargs)
+
     async def test_zone_pages_filter_conflicts_and_do_not_refill(self):
         import main
         self.client.return_value = {"status": "ok", "movies": [
@@ -649,13 +680,16 @@ class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
 
     @patch.object(javdb, "_runtime_options", return_value={"latest_mixed": True, "app_api_enabled": True})
     @patch.object(javdb, "_latest_for_zone", new_callable=AsyncMock)
-    async def test_mixed_app_uses_release_date_even_when_old_movie_was_updated(self, fetch, _options):
-        fetch.side_effect = [
+    async def test_mixed_app_uses_the_selected_date(self, fetch, _options):
+        zones = [
             [{"code": "OLD-001", "release_date": "2020-01-01", "javdb_updated_at": "2026-12-20"}],
             [{"code": "NEW-001", "release_date": "2026-12-10", "javdb_updated_at": "2026-12-10"}],
         ]
-        rows = await javdb.get_latest(max_results=2)
-        self.assertEqual([row["code"] for row in rows], ["NEW-001", "OLD-001"])
+        for order, expected in (("update", ["OLD-001", "NEW-001"]), ("release", ["NEW-001", "OLD-001"])):
+            with patch("config_manager.load", return_value={"javdb_app_latest_sort": order}):
+                fetch.side_effect = zones
+                rows = await javdb.get_latest(max_results=2)
+                self.assertEqual([row["code"] for row in rows], expected)
 
     @patch.object(javdb, "_runtime_options", return_value={"latest_mixed": True})
     @patch.object(javdb, "_latest_for_zone", new_callable=AsyncMock)

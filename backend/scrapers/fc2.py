@@ -501,6 +501,18 @@ def _prefetch_count() -> int:
     return max(0, min(n, 60))
 
 
+def cached_seed_metadata(numbers: str) -> dict:
+    """Only return already warmed list fields for pending FC2 cards. Never fetch details."""
+    result = {}
+    for num in numbers.split(",", FC2_LATEST_MAX)[:FC2_LATEST_MAX]:
+        if not re.fullmatch(r"[0-9]{5,7}", num):
+            continue
+        cached = _LIST_ENRICH_CACHE.get(num)
+        if cached and (cached.get("title") or cached.get("cover")):
+            result[num] = {key: cached[key] for key in ("title", "cover") if cached.get(key)}
+    return result
+
+
 def _apply_cached_missav(items: list[dict]) -> None:
     """用**已预热**的 MissAV 缓存就地升级列表卡（仅命中缓存，零网络）。
     FC2 最新卡的临时标题来自种子文件名、质量低 → 有 MissAV 干净标题就替换。"""

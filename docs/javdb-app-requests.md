@@ -29,11 +29,11 @@
 
 v1.4.7.6 的混合模式会把 20 条分给有码和无码，再合并展示。新版首页通过 `/api/latest?source=javdb&zone=uncensored&page=1` 分区取数。启用 JavDB 后，前一个分区返回再请求下一个，成功取得条目后显示「JavDB 无码」「JavDB 有码」「JavDB FC2」。只选择独立 FC2 来源时使用 `source=fc2&zone=fc2`。旧网页模式仍使用原有数量和混合设置。
 
-三个分区的 App 请求都使用 `sort_by=release&order_by=desc`。有码、无码保留返回顺序。[SDK v0.9.1 的浏览排序选项](https://github.com/FlanChanXwO/javdb-cli/blob/v0.9.1/docs/usage/zh-CN/command.md#javdb-browse)没有列出番号排序，发行日期与番号也不一定一致。
+三个分区共用 `javdb_app_latest_sort`。默认按更新日期获取（`sort_by=update`），可在 JavDB App API 设置中改为按发行日期获取（`sort_by=release`）。两种方式均使用 `order_by=desc`。浏览器恢复首页和后端复用列表时都会校验排序方式。有码、无码保留返回顺序。[SDK v0.9.1 的浏览排序选项](https://github.com/FlanChanXwO/javdb-cli/blob/v0.9.1/docs/usage/zh-CN/command.md#javdb-browse)没有列出番号排序，日期与番号也不一定一致。
 
-启用 sukebei 时，并行请求一次 `/api/latest/fc2-seeds`，只取种子站第一页，后端最多等 5 秒。列表不调用 FlareSolverr，失败不补抓。MissAV 沿用缓存及可关闭的后台直连预热。种子与 App 首批记录按番号去重，优先保留 JavDB 资料，再按番号数字降序分成本地页。只命中种子的卡片不会按番号补查 App。
+启用 sukebei 时，并行请求一次 `/api/latest/fc2-seeds`，只取种子站第一页，后端最多等 5 秒。列表不调用 FlareSolverr，失败不补抓。MissAV 沿用缓存及可关闭的后台直连预热。翻页请求中的 `seed_numbers` 只用于读取本地已缓存的标题和封面，不传给 JavDB，也不影响 App 列表缓存。只命中种子的卡片不会按番号补查 App。
 
-浏览器独立保存已请求的 App 页码和已显示的页码。翻完 FC2 本地页后点击「下一页」才请求 App 第 2 页。后续只对新页中未展示过的番号降序排列，旧页不回填。一个较大的番号首次出现在第 2 页时，就留在第 2 页。仅与种子重合的记录可补充原卡片资料，不会自动追页。
+浏览器分别保存已显示的页面、已请求的 App 页码和未显示的条目。FC2 首次展示时，将种子和 App 第 1 页合并去重，优先保留 JavDB 资料，按番号数字降序取前 20 条。首次进入第 2 页时请求 App 第 2 页，与上次剩余条目一起按相同规则取前 20 条，其余留到第 3 页。以后每次翻到新页都重复此步骤。重复番号只补资料，旧页不回填。请求失败时保留剩余条目供手动重试。App 到末页或暂停后，可继续查看剩余条目，不再请求 App。
 
 「全部」和其他来源使用已有结果分页。客户端默认一次请求 20 条，按过滤前的条数判断是否满页。App 短页、空页或整页重复时停止。网络失败不会自动重试，账号受限或会话失效会停止后续分区请求。
 

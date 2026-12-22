@@ -207,9 +207,14 @@ def _run_client(operation: str, session: Session | None, *, timeout: float, **fi
     return {"status": "request_failed"}
 
 
+def latest_sort() -> str:
+    return "release" if config_manager.load().get("javdb_app_latest_sort") == "release" else "update"
+
+
 def _browse_recent(session: Session, page: int, limit: int, timeout: float = 6,
                    *, zone: str = "censored") -> dict:
-    return _request("browse", session, zone=zone, page=page, limit=limit, timeout=timeout)
+    # Include the sort in the request cache key, even on page one.
+    return _request("browse", session, zone=zone, sort_by=latest_sort(), page=page, limit=limit, timeout=timeout)
 
 
 def fc2_number(code: str) -> str:

@@ -679,8 +679,8 @@ async def get_latest(proxy: Optional[str] = None, max_results: int = 40, *, diag
     rows = list(mixed.values())[:max_results]
     if diagnostics is not None:
         diagnostics.update(requested=max_results, returned=len(rows), zones=per_zone)
-    # The compatibility endpoint must not undo the App's release-date sort.
-    date_key = "release_date" if prefer_app else "javdb_updated_at"
+    # Preserve the selected App ordering when combining the two zones.
+    date_key = "release_date" if prefer_app and javdb_app.latest_sort() == "release" else "javdb_updated_at"
     if rows and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", row.get(date_key) or "") for row in rows):
         rows.sort(key=lambda row: row[date_key], reverse=True)
     return rows

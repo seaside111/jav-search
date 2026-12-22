@@ -18,6 +18,7 @@ DEFAULT_CONFIG = {
     "javdb_cookie": "",                  # 手动填入浏览器导出的 JavDB Cookie（如 cf_clearance=xxx; _jdb_session=yyy）
     "javdb_prefetch_extras": False,      # 网页回退时，按顺序补全当前页的基本信息
     "javdb_app_enabled": False,
+    "javdb_app_latest_sort": "update",  # App 首页按更新日期或发行日期（release）倒序
     # V1.4.3：FC2-PPV 数据源（fc2ppvdb.com，强制 Cloudflare Turnstile，必须走 FlareSolverr）
     "fc2_flaresolverr_url": "",          # FC2 专用 FlareSolverr 地址；留空则复用 javdb_flaresolverr_url
     "fc2_flaresolverr_use_proxy": True,  # FlareSolverr 是否复用主代理；其自带出口时关掉走直连
