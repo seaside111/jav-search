@@ -681,6 +681,22 @@ async def _fetch_fc2ppvdb_latest(proxy: Optional[str], pool: int) -> list[dict]:
     return items
 
 
+async def latest_seed_page(proxy: Optional[str]) -> list[dict]:
+    """One direct page alongside App browsing, without the legacy slow-site fallback."""
+    try:
+        items = await asyncio.wait_for(
+            _sukebei.fetch_fc2_latest(proxy, limit=FC2_LATEST_MAX, max_pages=1), timeout=5)
+    except asyncio.TimeoutError:
+        return []
+    items = _sort_by_number_desc(items)
+    for item in items:
+        item["fc2_seed"] = True
+    if _missav_enabled():
+        _apply_cached_missav(items)
+        _schedule_prewarm(items, proxy)
+    return items
+
+
 async def _legacy_latest(proxy: Optional[str], pool: int) -> list[dict]:
     sukebei_items = []
     if _sukebei_enabled():

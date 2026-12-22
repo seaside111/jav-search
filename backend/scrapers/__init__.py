@@ -344,7 +344,7 @@ async def cached_scrape_detail(code: str, sources: list[str]) -> Optional[dict]:
 
 async def enrich(items: list[dict], proxy: Optional[str] = None,
                  concurrency: int = 10, per_timeout: float = 9.0,
-                 with_status: bool = False, interactive: bool = False) -> list:
+                 with_status: bool = False, interactive: bool = False, javdb_web: bool = False) -> list:
     """
     按需抓取详情。items 为待补全的条目（需含 url + source），
     返回与输入等长、顺序一致的详情列表（失败/超时项为 None）。
@@ -374,7 +374,7 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
 
     # A saved session scopes local cache entries even if browsing was turned off.
     # Only a single explicit foreground action may fetch a missing App detail.
-    session = load_session() if (prefer_javdb_app or not interactive) and any(
+    session = load_session() if not javdb_web and (prefer_javdb_app or not interactive) and any(
         (item.get("source") or "").lower() == "javdb" for item in items) else None
 
     async def one(item):
@@ -396,7 +396,7 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
         mod = SOURCE_MODULES.get(source) or DETAIL_FALLBACK_MODULES.get(source)
         if not mod or not url:
             return result(None, "invalid")
-        if source == "javdb" and (prefer_javdb_app or not interactive):
+        if source == "javdb" and not javdb_web and (prefer_javdb_app or not interactive):
             app_detail = None
             if session:
                 app_cache_key = javdb.app_cache_key(session, url)
@@ -415,7 +415,7 @@ async def enrich(items: list[dict], proxy: Optional[str] = None,
             if interactive:
                 return result(None, "app_unavailable")
             # A background cache miss follows the original web/FC2 path below.
-        if source == "javdb" and (num := fc2_number(item.get("code", ""))):
+        if source == "javdb" and not javdb_web and (num := fc2_number(item.get("code", ""))):
             source, mod, url = "fc2", fc2, f"{fc2.FC2_BASE}/articles/{num}"
         # 缓存命中即直接返回——前台预抓/点开详情/刮削回源共用这份缓存，
         # 「后台已抓过的内容刮削直接拿，没抓过才真去抓」。

@@ -194,7 +194,7 @@ func send(req request) response {
 		return response{"status": "ok"}
 	case "browse":
 		result, err := client.Browse(ctx, api.BrowseQuery{
-			Zone: req.Zone, Page: req.Page, Limit: req.Limit, Sort: "update", Order: "desc",
+			Zone: req.Zone, Page: req.Page, Limit: req.Limit, Sort: api.SortReleaseDate, Order: api.OrderDescending,
 		})
 		if err != nil {
 			return failed(err)

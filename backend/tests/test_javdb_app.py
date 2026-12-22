@@ -358,6 +358,71 @@ class AppRequestBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.client.assert_called_once()
         self.assertEqual(self.client.call_args.args[0], "search")
 
+    async def test_explicit_search_channel_applies_to_list_and_opened_detail(self):
+        import main
+        self.client.return_value = {"status": "ok", "movies": [MOVIE]}
+        with (patch.object(javdb, "_fetch_list_only", return_value=([dict(self.item)], "ok")) as web,
+              patch.object(javdb, "fetch_detail", return_value={**self.item, "title": "Web"}) as detail,
+              patch.object(fc2, "search_list", return_value=[]) as independent):
+            result = await main.api_search(main.SearchRequest(query="TEST-001", search_source="javdb_web"))
+            self.assertTrue(result["results"][0]["javdb_web"])
+            response = await main.api_details(main.DetailsRequest(items=[self.item], opened=True, javdb_web=True))
+            self.assertEqual(response["results"][0]["title"], "Web")
+            detail.assert_awaited_once()
+            self.client.assert_not_called()
+            result = await main.api_search(main.SearchRequest(query="TEST-001", search_source="javdb_api"))
+            self.assertEqual(result["results"][0]["source"], "JavDB")
+            self.assertEqual(result["total"], 1)
+            self.assertEqual(self.client.call_args.args[0], "search")
+            self.assertEqual(self.client.call_args.kwargs["limit"], 20)
+            web.assert_awaited_once()
+            independent.assert_not_awaited()
+            await main.api_search(main.SearchRequest(query="TEST-001", search_source="fc2"))
+            independent.assert_awaited_once()
+            self.assertFalse(independent.await_args.kwargs.get("allow_app"))
+            self.client.assert_called_once()
+
+    async def test_disabled_or_unsupported_source_never_broadens_search(self):
+        import main
+        with patch("main.search") as search_all:
+            for source, mode in (("javbus", "auto"), ("javdb_api", "actor"), ("javdb_api", "code")):
+                if mode == "code":
+                    self.config["javdb_app_enabled"] = False
+                with self.assertRaises(main.HTTPException):
+                    await main.api_search(main.SearchRequest(query="Example", mode=mode, search_source=source))
+            search_all.assert_not_awaited()
+            self.client.assert_not_called()
+
+    async def test_seed_page_is_direct_only_and_independent_of_javdb(self):
+        import main
+        seeds = [{"code": f"FC2-PPV-{n}", "source": "FC2"} for n in (999999, 1000000)]
+        with (patch.object(fc2._sukebei, "fetch_fc2_latest", return_value=seeds) as direct,
+              patch.object(fc2, "_legacy_latest") as legacy,
+              patch.object(fc2, "_fetch_fc2ppvdb_latest") as shield,
+              patch.object(fc2, "_missav_enabled", return_value=True),
+              patch.object(fc2, "_LIST_ENRICH_CACHE", {"1000000": {"title": "Cached"}}),
+              patch.object(fc2, "_schedule_prewarm") as warm):
+            rows = (await main.api_fc2_seeds())["results"]
+            self.assertEqual([r["code"] for r in rows], ["FC2-PPV-1000000", "FC2-PPV-999999"])
+            self.assertEqual(rows[0]["title"], "Cached")
+            self.assertTrue(rows[0]["fc2_seed"])
+            url = "https://fc2ppvdb.com/articles/1000000"
+            request = main.DetailsRequest(opened=True, items=[{**rows[0], "url": url}])
+            detail = (await main.api_details(request))["results"][0]
+            self.assertEqual(detail["title"], "Cached")
+            direct.assert_awaited_once_with(None, limit=100, max_pages=1)
+            warm.assert_called_once()
+            direct.side_effect = asyncio.TimeoutError
+            self.assertEqual((await main.api_fc2_seeds())["results"], [])
+            for change in ({"fc2_latest_use_sukebei": False}, {"show_latest": False},
+                           {"javdb_app_enabled": False}, {"latest_sources": ["javbus"]}):
+                with patch.dict(self.config, change):
+                    self.assertTrue((await main.api_fc2_seeds())["disabled"])
+            self.assertEqual(direct.await_count, 2)
+            legacy.assert_not_awaited()
+            shield.assert_not_awaited()
+            self.client.assert_not_called()
+
     async def test_background_web_fallback_and_url_cache_with_app_on_and_off(self):
         for enabled in (True, False):
             self.config["javdb_app_enabled"] = enabled
@@ -581,6 +646,16 @@ class JavdbAppRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({call.kwargs["zone"] for call in fetch.call_args_list},
                          {"censored", "uncensored"})
         web.assert_not_awaited()
+
+    @patch.object(javdb, "_runtime_options", return_value={"latest_mixed": True, "app_api_enabled": True})
+    @patch.object(javdb, "_latest_for_zone", new_callable=AsyncMock)
+    async def test_mixed_app_uses_release_date_even_when_old_movie_was_updated(self, fetch, _options):
+        fetch.side_effect = [
+            [{"code": "OLD-001", "release_date": "2020-01-01", "javdb_updated_at": "2026-12-20"}],
+            [{"code": "NEW-001", "release_date": "2026-12-10", "javdb_updated_at": "2026-12-10"}],
+        ]
+        rows = await javdb.get_latest(max_results=2)
+        self.assertEqual([row["code"] for row in rows], ["NEW-001", "OLD-001"])
 
     @patch.object(javdb, "_runtime_options", return_value={"latest_mixed": True})
     @patch.object(javdb, "_latest_for_zone", new_callable=AsyncMock)

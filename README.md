@@ -81,7 +81,7 @@ docker stop jav-search && docker rm jav-search
 # 再次执行上面的 docker run 命令即可
 ```
 
-> 当前正式版本为 `v1.4.7.7`，也可以将镜像标签 `:latest` 换成固定版本标签 `:v1.4.7.7`。
+> 当前正式版本为 `v1.4.7.8`，也可以将镜像标签 `:latest` 换成固定版本标签 `:v1.4.7.8`。
 
 版本检测读取 GitHub 的最新正式 Release（`/releases/latest`），不是直接读取 GHCR 的 `:latest` 标签。正式版本必须推送版本 tag；GitHub Actions 会自动创建对应 Release，并把 tag 注入镜像的 `/api/version`。Beta Release 不会作为正式版本参与检测。
 
@@ -122,13 +122,20 @@ FlareSolverr（依次试容器名 / `host.docker.internal` / 网桥网关 / `127
 
 ---
 
+### 首页搜索
+
+搜索框旁可分别选择搜索模式和来源。默认「全部来源」沿用设置中启用的来源。也可以单独选择 JavBus、JavDB 网页、AVSOX、AVMOO、FC2 或 DMM/FANZA。启用 JavDB 和 App API 后可另选「JavDB API」。浏览器记住手动选择，已停用的来源会回到「全部来源」。
+
+「JavDB 网页」搜索和打开结果都走网页。「JavDB API」只查一页影片，自动模式把番号以外的输入当作关键词。要按演员查作品，请选择「JavDB 网页」或「全部来源」。单选 FC2 使用独立 FC2 来源。这些选择不改变首页分类和后台刮削设置。
+
 ### JavDB App API 按需浏览
 
 如果账号已收到访问限制通知，请在「设置 → JavDB App API」关闭「按需使用 App API」并保存，等待官方确认恢复。请求数量限制是本项目的本地设置，不能保证账号不会受限。
 
 填写用户名或注册邮箱和密码，点击「登录或验证会话」获取验证码，填入后再次点击即可登录。留空账号和密码只验证已有会话。两种操作都不会试抓列表。「测试 App API 网络」仅供手动检查线路，不发送账号令牌。
 
-- 首页启用 JavDB 后，按「JavDB 无码 → JavDB 有码 → JavDB FC2」依次请求各区第一页。每区最多 20 条，有结果就显示对应分类。同时勾选 FC2 不会重复请求，只选 FC2 时仅加载 FC2 分区。网页模式的数量和合并设置不影响 App 分区。
+- 首页启用 JavDB 后，按「JavDB 无码 → JavDB 有码 → JavDB FC2」依次请求各区第一页，均按发行日期降序，每区最多 20 条 App 结果。同时勾选 FC2 不会重复请求，只选 FC2 时仅加载 FC2 分区。
+- 「用 sukebei 发现最新 FC2 番号」默认开启。首页并行取一页种子，与 FC2 首批结果合并去重，按番号数字降序分成每页最多 20 条的本地列表。后续 App 页只在新页内按番号降序排列，大号也留在新页。重复番号只补资料，不移动已展示的卡片。关闭此选项后，FC2 仍逐页按番号排序。
 - 各分区独立记住页码。点击该区「下一页」才请求尚未加载的一页。「全部」只翻看已有结果。切换分类、返回和重看已加载页都不会请求新列表。影片搜索仍只请求首批。返回不足或失败时不自动补抓。
 - 浏览列表时不预取详情和磁力。点开影片后先显示详情，再自动加载该片磁力，无需另点按钮。已有磁力、上游明确返回零条或在详情返回前关闭弹窗时会跳过后续请求。预告片仍需手动播放。
 - 同一后端进程会复用相同会话下相同参数的列表和搜索结果，最长 20 分钟。已加载的详情和磁力默认缓存 7 天。后台刮削始终优先复用已有资料和有效详情缓存。普通番号未命中时按 JavBus → JavDB 网页 → DMM → AVSOX → AVMOO 的顺序查询已启用的来源，FC2 沿用专用流程。后台不调用 App API，前台开关不改变后台来源顺序。
@@ -256,11 +263,12 @@ NFO 标题/简介的中文翻译即使用此处配置的翻译服务。
 | GET  | `/` | Web 前端 |
 | GET  | `/api/health` | 健康检查 |
 | GET  | `/api/version` | 版本检测（当前版本 vs GitHub 最新 release，带缓存） |
-| POST | `/api/search` | 搜索影片（列表） |
+| POST | `/api/search` | 搜索影片，`search_source` 默认为 `all`，可选已启用的单一来源，JavDB 分为 `javdb_web` 和 `javdb_api` |
 | POST | `/api/details` | 单片点开时传 `opened: true`，批量补全不请求 App API |
 | POST | `/api/details/resolve` | 合并卡片点开后按来源补充详情 |
 | POST | `/api/javdb/app/magnets/{movie_id}` | 仅为已取得详情的影片加载磁力 |
 | GET  | `/api/latest` | 首页最新片源。`?source=javdb&zone=uncensored&page=1` 取 App 单个分区的一页，分区可选 `uncensored`、`censored`、`fc2` |
+| GET  | `/api/latest/fc2-seeds` | App 首页 FC2 补充列表，只取一页 sukebei，不查询 JavDB |
 | GET  | `/api/img` | 图片代理（封面/样品图，内存+磁盘缓存） |
 | GET  | `/api/javdb/test` | JavDB 连通诊断 |
 | GET  | `/api/fc2/test` | FC2（fc2ppvdb）连通诊断 |

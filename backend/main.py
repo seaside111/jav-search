@@ -8,7 +8,7 @@ import sys
 import json
 import time
 import hashlib
-from typing import Optional
+from typing import Literal, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response as FastResponse
@@ -47,8 +47,8 @@ _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.7"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.7"
+    _IMAGE_VERSION = "1.4.7.8"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.8"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -199,6 +199,7 @@ class SearchRequest(BaseModel):
     query: str
     mode: Optional[str] = "auto"   # auto | code | actor | keyword
     sources: Optional[list[str]] = None
+    search_source: Literal["all", "javbus", "javdb_web", "javdb_api", "fc2", "avsox", "avmoo", "dmm"] = "all"
     max_results: Optional[int] = None  # 覆盖配置中的上限（受硬上限约束）
 
 
@@ -212,6 +213,7 @@ class DetailsRequest(BaseModel):
     items: list[DetailItem]        # App API 只接受用户打开的单条详情
     app_only: bool = False  # Legacy background requests never fetch App data.
     opened: bool = False
+    javdb_web: bool = False
 
 
 class ResolveDetailRequest(BaseModel):
@@ -705,7 +707,16 @@ async def api_search(req: SearchRequest):
 
     config = load_config()
     proxy = config.get("proxy") or None
-    sources = req.sources or config.get("sources", ["javbus", "javdb"])
+    enabled = config.get("sources", ["javbus", "javdb"])
+    sources = req.sources or enabled
+    selected = req.search_source
+    if selected != "all":
+        source = "javdb" if selected in ("javdb_api", "javdb_web") else selected
+        if source not in enabled:
+            raise HTTPException(status_code=400, detail="该搜索来源已停用，请重新选择")
+        sources = [source]
+    if selected == "javdb_api" and not config.get("javdb_app_enabled"):
+        raise HTTPException(status_code=400, detail="请先在设置中启用 JavDB App API")
     max_results = int(req.max_results or config.get("max_results", 300))
     max_results = max(1, min(max_results, MAX_RESULTS_HARD_CAP))
 
@@ -713,6 +724,10 @@ async def api_search(req: SearchRequest):
     mode = req.mode
     if mode == "auto" or not mode:
         mode = detect_search_mode(req.query.strip())
+        if selected == "javdb_api" and mode == SEARCH_MODE_ACTOR:
+            mode = SEARCH_MODE_KEYWORD
+    if selected == "javdb_api" and mode == SEARCH_MODE_ACTOR:
+        raise HTTPException(status_code=400, detail="此处 JavDB API 按影片搜索，按演员查找请选 JavDB 网页")
 
     try:
         results = await search(
@@ -721,8 +736,11 @@ async def api_search(req: SearchRequest):
             proxy=proxy,
             sources=sources,
             max_results=max_results,
-            interactive=True,
+            interactive=selected in ("all", "javdb_api"),
         )
+        if selected == "javdb_web":
+            for row in results:
+                row["javdb_web"] = True
         return {
             "success": True,
             "mode": mode,
@@ -752,7 +770,8 @@ async def api_details(req: DetailsRequest):
     try:
         if req.app_only or (config.get("javdb_app_enabled") and (not req.opened or len(req.items) != 1)):
             return {"success": True, "results": [None] * len(items)}
-        results = await enrich(items, proxy=proxy, interactive=req.opened and len(req.items) == 1)
+        results = await enrich(items, proxy=proxy, interactive=req.opened and len(req.items) == 1,
+                               javdb_web=req.javdb_web)
         return {"success": True, "results": results,
                 "javdb_app_status": app_status() if config.get("javdb_app_enabled") else ""}
     except Exception as e:
@@ -802,6 +821,18 @@ async def api_detail_resolve(req: ResolveDetailRequest):
     except Exception as e:
         return {"success": True, "status": "error", "detail": None,
                 "error": f"{type(e).__name__}: {e}"}
+
+
+@app.get("/api/latest/fc2-seeds")
+async def api_fc2_seeds():
+    """Independent, direct-only discovery for the App FC2 tab. Never page JavDB here."""
+    config = load_config()
+    sources = config.get("latest_sources") or config.get("sources", ["javbus", "javdb"])
+    if not (config.get("show_latest", True) and config.get("javdb_app_enabled") is True
+            and config.get("fc2_latest_use_sukebei", True) and {"fc2", "javdb"}.intersection(sources)):
+        return {"success": True, "results": [], "disabled": True}
+    rows = await fc2_scraper.latest_seed_page(config.get("proxy") or None)
+    return {"success": True, "results": rows}
 
 
 @app.get("/api/latest")

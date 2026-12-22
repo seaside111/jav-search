@@ -200,6 +200,148 @@ def verify_fc2_limit(browser):
             page.close()
 
 
+def verify_search_sources(browser):
+    config = {"show_latest": False, "sources": ["javdb", "fc2", "dmm"],
+              "javdb_app_enabled": True, "javdb_app_session_saved": True}
+    with fixture() as (base, _):
+        page = browser.new_page()
+        requests, errors = [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def handle(route):
+            request = route.request
+            path = urlsplit(request.url).path
+            if not request.url.startswith(base):
+                route.abort()
+            elif path == "/api/config":
+                route.fulfill(json=config)
+            elif path == "/api/search":
+                body = request.post_data_json
+                requests.append(body)
+                row = {**JAVDB, "javdb_web": body["search_source"] == "javdb_web"}
+                route.fulfill(json={"success": True, "mode": body["mode"], "total": 1, "results": [row]})
+            elif path == "/api/details":
+                requests.append(request.post_data_json)
+                route.fulfill(json={"success": True, "results": [{**JAVDB, "detail_loaded": True}]})
+            elif path.startswith(("/api/details/", "/api/javdb/app/")):
+                errors.append(path)
+                route.abort()
+            else:
+                route.continue_()
+
+        try:
+            page.route("**/*", handle)
+            page.goto(base)
+            source = page.locator("#sourceSelect")
+            mode = page.locator("#modeSelect")
+            expect(source.locator("option")).to_have_text(["全部来源", "JavDB 网页", "JavDB API", "FC2", "DMM/FANZA"])
+            expect(source).to_have_value("all")
+            source.select_option("javdb_web")
+            mode.select_option("code")
+            page.reload()
+            expect(source).to_have_value("javdb_web")
+            expect(mode).to_have_value("code")
+            page.locator("#searchInput").fill(CODE)
+            page.locator("#searchBtn").click()
+            expect(page.locator(".card-code")).to_have_text(CODE)
+            assert requests == [{"query": CODE, "mode": "code", "search_source": "javdb_web"}]
+            source.select_option("javdb_api")
+            page.evaluate("openDetail(0)")
+            assert requests[-1]["javdb_web"] is True
+            expect(page.locator("#detailContent")).not_to_contain_text("检查预告片")
+            page.evaluate("closeDetail()")
+            with page.expect_response("**/api/search"):
+                page.locator("#searchBtn").click()
+            assert requests[-1]["search_source"] == "javdb_api"
+            page.reload()
+            expect(source).to_have_value("javdb_api")
+            for width in (320, 390, 740, 768, 1024):
+                page.set_viewport_size({"width": width, "height": 720})
+                expect(source).to_be_visible()
+                expect(mode).to_be_visible()
+                assert page.locator("header").evaluate("el => el.scrollWidth <= el.clientWidth")
+                assert page.locator("#searchInput").bounding_box()["width"] >= 100
+            config["javdb_app_enabled"] = False
+            page.reload()
+            expect(source.locator("option")).to_have_count(4)
+            expect(source).to_have_value("all")
+            assert not errors, errors
+        finally:
+            page.close()
+
+
+def verify_fc2_number_order(browser, seeds_enabled):
+    config = {"show_latest": True, "sources": ["fc2"], "fc2_latest_use_sukebei": seeds_enabled,
+              "javdb_app_enabled": True, "javdb_app_session_saved": True}
+    first = [5002405, 5002603, *range(5002410, 5002428)]
+    second = [5002301, 5002613, 5002405]
+    seeds = [5002603, 5002609, 999999] if seeds_enabled else []
+    with fixture() as (base, _):
+        page = browser.new_page()
+        calls, errors = [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def handle(route):
+            request = route.request
+            uri = urlsplit(request.url)
+            if not request.url.startswith(base):
+                route.abort()
+            elif uri.path == "/api/config":
+                route.fulfill(json=config)
+            elif uri.path == "/api/latest/fc2-seeds":
+                calls.append("seeds")
+                route.fulfill(json={"success": True, "results": [
+                    {"code": f"FC2-{n}", "source": "FC2", "title": "Seed", "fc2_seed": True,
+                     "url": f"https://fc2ppvdb.com/articles/{n}"} for n in seeds]})
+            elif uri.path == "/api/latest":
+                number = int(parse_qs(uri.query)["page"][0])
+                calls.append(number)
+                rows = [{"code": f"FC2-PPV-{n}", "source": "JavDB", "title": "App",
+                         "url": f"https://javdb.com/v/Test{n}"} for n in (first if number == 1 else second)]
+                route.fulfill(json={"success": True, "zone": "fc2", "app": "ready", "page": number,
+                                    "has_more": number == 1, "results": rows})
+            elif uri.path == "/api/details" and request.post_data_json["items"][0]["source"] == "FC2":
+                seed = request.post_data_json["items"][0]
+                route.fulfill(json={"success": True, "results": [{**seed, "title": "MissAV", "detail_loaded": True}]})
+            elif uri.path.startswith(("/api/details", "/api/javdb/app")):
+                errors.append(uri.path)
+                route.abort()
+            else:
+                route.continue_()
+
+        def visible():
+            return [int(code.split("-")[-1]) for code in page.locator(".card-code").all_text_contents()]
+
+        try:
+            page.route("**/*", handle)
+            page.goto(base)
+            page.locator("#sourceFilter button", has_text="JavDB FC2").click()
+            initial = sorted(set(first + seeds), reverse=True)
+            assert visible() == initial[:20]
+            assert page.evaluate("currentResults.find(r => r.code.endsWith('2603')).title") == "App"
+            next_btn = page.locator("#pagination button", has_text="下一页")
+            if seeds_enabled:
+                page.evaluate("openDetail(pageIndices(1)[0])")
+                expect(page.locator("#detailContent")).to_contain_text("MissAV")
+                page.evaluate("closeDetail()")
+                next_btn.click()
+                assert visible() == initial[20:]
+            assert sorted(calls, key=str) == ([1, "seeds"] if seeds_enabled else [1])
+            with page.expect_response("**/api/latest?source=fc2&zone=fc2&page=2"):
+                page.evaluate("gotoPage(currentPage+1); gotoPage(currentPage+1)")
+            expect(page.locator("#pagination button", has_text="已到末页")).to_be_disabled()
+            assert visible() == [5002613, 5002301]
+            page.evaluate("gotoPage(1)")
+            assert visible() == initial[:20]
+            page.reload()
+            expect(page.locator(".card")).to_have_count(20)
+            assert visible() == initial[:20]
+            assert sorted(calls, key=str) == ([1, 2, "seeds"] if seeds_enabled else [1, 2])
+            assert not errors, errors
+        finally:
+            page.close()
+
+
 def verify_zone_paging(browser):
     config = {"show_latest": True, "sources": ["javdb", "javbus", "fc2"],
               "javdb_latest_mixed": True, "javdb_app_enabled": True, "javdb_app_session_saved": True}
@@ -385,6 +527,11 @@ if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
+            verify_search_sources(browser)
+            print("PASS enabled search sources, channel persistence, detail routing and responsive layout")
+            for seeds_enabled in (False, True):
+                verify_fc2_number_order(browser, seeds_enabled)
+                print(f"PASS FC2 page-local numeric order, stable earlier pages and request count, seeds={seeds_enabled}")
             for open_before_javdb in (False, True):
                 run(browser, open_before_javdb)
                 print(f"PASS DMM first, open before JavDB: {open_before_javdb}")

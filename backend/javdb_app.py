@@ -21,6 +21,9 @@ APP_PAGE_SIZE = 20
 UPGRADE_RETRY_SECONDS = 300
 _upgrade_until = 0.0
 _request_lock = Lock()
+# Windows cannot replace the session file while another thread is reading it.
+# Keep file operations separate from the potentially long-running network lock.
+_session_file_lock = Lock()
 # Single backend process. Only short-lived responses, never passwords or login tokens.
 _responses = OrderedDict()
 _CACHE_TTL = {"browse": 1200, "search": 1200, "detail": 60, "magnets": 1200}
@@ -69,7 +72,9 @@ def _valid_session(host, device_id, token, username="") -> Session | None:
 
 def load_session() -> Session | None:
     try:
-        data = json.loads(_session_path().read_text(encoding="utf-8"))
+        with _session_file_lock:
+            raw = _session_path().read_text(encoding="utf-8")
+        data = json.loads(raw)
         if isinstance(data, dict):
             session = _valid_session(data.get("host"), data.get("device_id"), data.get("token"), data.get("username"))
             if session and data.get("paused") in ("access_restricted", "auth_required"):
@@ -90,7 +95,8 @@ def _save_session(session: Session) -> None:
         ) as handle:
             temp_path = Path(handle.name)
             json.dump({k: v for k, v in asdict(session).items() if k != "paused" or v}, handle)
-        os.replace(temp_path, path)
+        with _session_file_lock:
+            os.replace(temp_path, path)
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
@@ -98,7 +104,7 @@ def _save_session(session: Session) -> None:
 
 def clear_session() -> dict:
     try:
-        with _request_lock:
+        with _request_lock, _session_file_lock:
             _session_path().unlink(missing_ok=True)
             _responses.clear()
             _blocked.clear()
