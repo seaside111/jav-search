@@ -107,7 +107,7 @@ def _strip_trailing_part(name: str) -> str:
 # （10musume/1pondo/Carib 060226_01、heydouga-4017-001）等。
 # 顺序很重要：更「专」「长」的格式排在前，避免被宽松规则截断（如 heydouga 不被截成 HEYDOUGA-4017）。
 _CODE_PATTERNS = [
-    re.compile(r'\b(FC2-?(?:PPV-?)?\d{5,8})(?![0-9])', re.IGNORECASE),  # FC2-PPV-1234567 / FC2-1234567
+    re.compile(r'(?<![a-zA-Z0-9])(FC2[-_. ]?(?:PPV[-_. ]?)?\d{5,8})(?![0-9])', re.IGNORECASE),  # FC2-PPV-1234567 / FC2-1234567
     re.compile(r'\b([A-Z]{3,10}-\d{3,5}-\d{2,4})\b', re.IGNORECASE),     # heydouga-4017-001（厂牌-数字-数字）
     re.compile(r'\b([A-Z]{1,8}\d{1,4}-\d{2,6})\b', re.IGNORECASE),      # T28-304（字母+数字-数字）
     re.compile(r'\b(\d{3,4}[A-Z]{2,6}-\d{2,5})\b', re.IGNORECASE),       # 390JAC-234 / 259LUXU-1234
@@ -486,7 +486,7 @@ def _match_code(text: str) -> str:
                 return f"{m.group(1).upper()}-{m.group(2)}"
             value = m.group(1).upper()
             if value.startswith("FC2"):
-                number = re.search(r"\d{5,8}", value)
+                number = re.search(r"\d{5,8}", value[3:])
                 if number:
                     return f"FC2-PPV-{number.group(0)}"
             return value
@@ -507,6 +507,10 @@ def _code_from_name(name: str) -> str:
         # 先去方括号+站点域名匹配；不中再保留方括号(番号可能在[]内)仅去广告域名匹配。
         return _match_code(_clean_noise(n)) or _match_code(_SITE_NOISE.sub(' ', n))
 
+    # Underscores around quality tags are word characters for Python's \b.
+    # Leave underscores inside identifiers (including date codes) intact.
+    name = re.sub(r'_(?=(?:[248]k|[0-9]{3,4}p|[0-9]{2,3}fps|[xh]26[45]|hevc|uhd)(?:$|[._ -]))',
+                  ' ', name, flags=re.IGNORECASE)
     full = _best(name)
     # 整串若被结尾分集标记(_1 / _cd2 / 末尾A 等)的 `_` 等截断 \b，会导致：
     #   ① 完全识别不出（如 ABP-123_2）；或 ② 被更宽松的规则截成更短的错号
@@ -912,11 +916,12 @@ def _multipart_parts(video_path: Path, code: str, watch_dir: str = "",
     all_videos = [p for p in all_videos if not _is_incomplete(p)]
     effective, _drop = classify_videos(
         all_videos, watch_dir, min_bytes=min_bytes, keep_bytes=keep_bytes)
-    if any(_norm(_recognize_code(p, watch_dir)) != _norm(code)
-           for p in effective):
-        return []
     candidates = [p for p in effective
                   if _norm(_recognize_code(p, watch_dir)) == _norm(code)]
+    # In a collection only explicit filenames can establish a multipart set.
+    # Bare parts inherited from the directory could belong to another movie.
+    if len(candidates) != len(effective) and any(not _code_from_name(p.stem) for p in effective):
+        return []
     if len(candidates) < 2:
         return []
 
@@ -3707,13 +3712,59 @@ def _is_incomplete(video_path: Path) -> bool:
                for marker in _INCOMPLETE_MARKERS)
 
 
-def _has_download_artifact(root: Path) -> bool:
-    """Detect unfinished files even before their final video name exists."""
+def _download_artifacts(root: Path) -> Optional[list[Path]]:
     try:
-        return any(p.is_file() and p.name.lower().endswith(_INCOMPLETE_MARKERS)
-                   for p in root.rglob("*"))
+        return [p for p in root.rglob("*")
+                if p.name.lower().endswith(_INCOMPLETE_MARKERS) and p.is_file()]
     except OSError:
-        return True  # inability to inspect is not proof of completion
+        return None
+
+
+def _has_download_artifact(root: Path) -> bool:
+    artifacts = _download_artifacts(root)
+    return artifacts is None or bool(artifacts)
+
+
+def _directory_batches(key: str, entries: list):
+    """Separate explicit collections while keeping ambiguous download trees together."""
+    artifacts = _download_artifacts(Path(key[4:]))
+    unfinished = set()
+    uncertain = artifacts is None
+    for marker in artifacts or []:
+        video = marker.with_suffix("")
+        code = _code_from_name(video.stem)
+        if video.suffix.lower() not in VIDEO_EXTS or not code:
+            uncertain = True
+            break
+        unfinished.add((video.parent, _norm(code)))
+
+    by_parent = {}
+    for path, stat in entries:
+        by_parent.setdefault(path.parent, []).append((path, stat))
+    fallback = []
+    for parent, siblings in by_parent.items():
+        groups = {}
+        labels = {}
+        for path, stat in siblings:
+            code = _code_from_name(path.stem)
+            normalized = _norm(code)
+            groups.setdefault(normalized, []).append((path, stat))
+            labels[normalized] = code
+        pending = {code for directory, code in unfinished if directory == parent}
+        if "" not in groups and len(groups.keys() | pending) > 1:
+            _log(f"合集分组：{parent}，{len(siblings)} 个视频，按文件番号分别检查："
+                 + "、".join(labels.values()))
+            for normalized, members in groups.items():
+                yield (f"collection:{parent}:{normalized}", members,
+                       uncertain or normalized in pending)
+            continue
+        # A bare part (A, CD2, etc.) may rely on the parent folder for its
+        # identity. Keep the original tree-wide completion gate in this case.
+        for normalized in groups:
+            _folder_history.pop(f"collection:{parent}:{normalized}", None)
+        fallback.extend(siblings)
+    if fallback:
+        yield key, fallback, uncertain or bool(artifacts)
 
 
 def _manual_file_stability(video_path: Path, stat_result, stable_needed: int,
@@ -4141,6 +4192,7 @@ async def _scan_once(config: dict, force_retry: bool = False) -> int:
     now = time.time()
     processed = 0
     n_total = n_done_before = n_incomplete = n_small = n_waiting = n_extra = 0
+    n_failed_before = 0
     n_backfilled = 0   # 本轮以归档目录为准补登签名（兜底跳过）的文件数
 
     state_ok, torrent_tasks = await _download_state_snapshot(config)
@@ -4158,7 +4210,7 @@ async def _scan_once(config: dict, force_retry: bool = False) -> int:
     # video into CD1/CD2 prematurely.
     multipart_snapshots = {}
     initial_videos = list(_iter_video_files(watch_dir, excluded_roots))
-    snapshot_videos = []
+    snapshot_groups = {}
     scan_file_stats = {}
     candidate_states = {}
     manual_groups = {}
@@ -4177,14 +4229,19 @@ async def _scan_once(config: dict, force_retry: bool = False) -> int:
     root_artifact_groups = _root_download_artifact_groups(watch_dir)
     blocked_groups = set()
     manual_ready = set()
-    for group_key, entries in manual_groups.items():
+    batches = []
+    for key, entries in manual_groups.items():
+        if key.startswith("dir:"):
+            batches.extend(_directory_batches(key, entries))
+        else:
+            batches.append((key, entries, root_artifact_groups is None or key in root_artifact_groups))
+    batch_keys = {}
+    for group_key, entries, has_artifact in batches:
+        for path, _ in entries:
+            batch_keys[str(path)] = group_key
         states = {candidate_states.get(str(path), "unmatched") for path, _st in entries}
         # A downloader-reported incomplete file or a temporary marker blocks
         # its download group, including deletion candidates.
-        if group_key.startswith("dir:"):
-            has_artifact = _has_download_artifact(Path(group_key[4:]))
-        else:
-            has_artifact = root_artifact_groups is None or group_key in root_artifact_groups
         if states & {"downloading", "marked_incomplete"} or has_artifact:
             _folder_history.pop(group_key, None)
             blocked_groups.add(group_key)
@@ -4196,8 +4253,7 @@ async def _scan_once(config: dict, force_retry: bool = False) -> int:
             state = candidate_states.get(str(candidate), "unmatched")
             if state == "completed":
                 # A pure API-tracked torrent is authoritative immediately. If
-                # the same directory also contains untracked files, wait for
-                # the directory batch gate so neither side races the other.
+                # same batch also contains untracked files, wait for stability.
                 if not has_unmatched or group_stable:
                     manual_ready.add(str(candidate))
                 continue
@@ -4206,26 +4262,29 @@ async def _scan_once(config: dict, force_retry: bool = False) -> int:
             if group_stable and stable:
                 manual_ready.add(str(candidate))
 
+    # Freeze each collection's same-code parts before move mode changes the folder.
     for candidate in initial_videos:
-        if str(candidate) in manual_ready:
-            snapshot_videos.append(candidate)
-    for candidate in snapshot_videos:
-        candidate_code = _recognize_code(candidate, watch)
-        if not candidate_code:
-            continue
-        candidate_siblings = [p for p in snapshot_videos
-                              if p.parent == candidate.parent]
-        try:
-            key = (candidate.parent.resolve(), _norm(candidate_code))
-        except Exception:
-            key = (candidate.parent, _norm(candidate_code))
-        if key in multipart_snapshots:
-            continue
-        parts = _multipart_parts(candidate, candidate_code, watch,
-                                 min_bytes=min_bytes, keep_bytes=keep_bytes,
-                                 videos=candidate_siblings)
-        if parts:
-            multipart_snapshots[key] = parts
+        fp = str(candidate)
+        if fp in manual_ready:
+            batch = batch_keys[fp]
+            group = batch if batch.startswith("collection:") else candidate.parent
+            snapshot_groups.setdefault(group, []).append(candidate)
+    for candidate_siblings in snapshot_groups.values():
+        checked = set()
+        for candidate in candidate_siblings:
+            candidate_code = _recognize_code(candidate, watch)
+            if not candidate_code or _norm(candidate_code) in checked:
+                continue
+            checked.add(_norm(candidate_code))
+            try:
+                key = (candidate.parent.resolve(), _norm(candidate_code))
+            except OSError:
+                key = (candidate.parent, _norm(candidate_code))
+            parts = _multipart_parts(candidate, candidate_code, watch,
+                                     min_bytes=min_bytes, keep_bytes=keep_bytes,
+                                     videos=candidate_siblings)
+            if parts:
+                multipart_snapshots[key] = parts
 
     for vf in initial_videos:
         if config.get("_automatic") and not _monitor_should_run(load_config()):
@@ -4250,7 +4309,10 @@ async def _scan_once(config: dict, force_retry: bool = False) -> int:
         replaced = bool(previous_retry and previous_retry.get("retry_signature") != signature)
         due = _retry_due(previous_retry, signature, now)
         if not force_retry and not due:
-            n_done_before += 1
+            n_failed_before += 1
+            if batch_keys.get(fp, "").startswith("collection:"):
+                reason = "等待重试" if previous_retry.get("next_retry_at") else "请检查失败任务后手动重试"
+                _log(f"合集未归档：{vf.name}，上次失败 {previous_retry['failure_kind']}，{reason}")
             continue
         if fp in _processed:
             if (force_retry or replaced or
@@ -4291,7 +4353,7 @@ async def _scan_once(config: dict, force_retry: bool = False) -> int:
         # touched until its complete visible video set has stayed quiet.
         if download_state in {"unmatched", "completed"} and fp not in manual_ready:
             n_waiting += 1
-            group_key = _manual_group_key(vf, watch_dir)
+            group_key = batch_keys.get(fp, "")
             if group_key in blocked_groups:
                 _log(f"等待同批下载完成：{vf.parent.name} / {vf.name}（检测到未完成下载或无法确认下载状态）")
                 continue
@@ -4458,7 +4520,7 @@ async def _scan_once(config: dict, force_retry: bool = False) -> int:
         _log(f"按归档目录补登已归档签名 {n_backfilled} 条（重启/换版后跳过原目录已归档文件）")
     _log(f"扫描完成：共 {n_total} 个视频 → 本次处理 {processed}，"
          f"等待稳定 {n_waiting}，下载中 {n_incomplete}，过小 {n_small}，"
-         f"广告/赠片 {n_extra}，先前已处理 {n_done_before}")
+         f"广告/赠片 {n_extra}，此前失败未重试 {n_failed_before}，先前已处理 {n_done_before}")
     return processed
 
 

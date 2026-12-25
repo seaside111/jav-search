@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import ExitStack
 import errno
 import sys
 import tempfile
@@ -10,6 +11,128 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config_manager
 import library
 import main
+
+
+class CollectionTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.watch, self.output = root / "in", root / "out"
+        self.folder = self.watch / "FC2-演员合集"
+        self.folder.mkdir(parents=True)
+        self.codes = ["FC2-PPV-2643836", "FC2-PPV-2767346", "FC2-PPV-2848093"]
+        self.files = [self.folder / f"{code}_4K_60fps.mp4" for code in self.codes]
+        for video in self.files:
+            video.write_bytes(video.stem.encode())
+            video.with_suffix(".mp4.jpg").write_bytes(b"original")
+        (self.folder / "preview.gif").write_bytes(b"gif")
+        self.config = dict(scrape_watch_dir=str(self.watch), scrape_output_dir=str(self.output),
+                           scrape_min_size_mb=0, archive_mode="move", archive_by_month=False,
+                           scrape_delete_extras=True, scrape_translate_enabled=False)
+        for name in ("_load_processed", "_save_processed", "_load_tasks", "_save_tasks",
+                     "_load_retries", "_save_retries", "_record_recent", "_log"):
+            stack.enter_context(mock.patch.object(library, name))
+        stack.enter_context(mock.patch.multiple(
+            library, _size_history={}, _folder_history={}, _processed=set(), _processed_sig={},
+            _retry_states={}, _tasks={}, _nfo_title_repair_checked=set()))
+        stack.enter_context(mock.patch.object(library, "_download_state_snapshot", return_value=(True, [])))
+        self.clock = stack.enter_context(mock.patch.object(library.time, "time", return_value=1000))
+        self.fail = set()
+
+        async def scrape(filepath, overwrite, config):
+            video = Path(filepath)
+            code = library._recognize_code(video, str(self.watch))
+            if code in self.fail:
+                return dict(success=False, code=code, error="missing", failure_kind="not_found")
+            stage = library._flat_sidecar_dir(video, code, config)
+            stage.mkdir(parents=True, exist_ok=True)
+            for name in (video.stem + ".nfo", "poster.jpg", "fanart.jpg"):
+                (stage / name).write_bytes(code.encode())
+            return dict(success=True, code=code, sidecar_dir=str(stage))
+        stack.enter_context(mock.patch.object(library, "_scrape_one", side_effect=scrape))
+
+    def scan(self, when, force=False):
+        self.clock.return_value = when
+        return asyncio.run(library._scan_once(self.config, force_retry=force))
+
+    def test_three_fc2_movies_have_independent_archives(self):
+        self.assertEqual(self.scan(1000), 0)
+        self.assertEqual(self.scan(1300), 3)
+        for video, code in zip(self.files, self.codes):
+            dest = self.output / code
+            self.assertEqual((dest / (code + ".mp4")).read_bytes(), video.stem.encode())
+            for name in (code + ".nfo", "poster.jpg", "fanart.jpg"):
+                self.assertEqual((dest / name).read_bytes(), code.encode())
+            self.assertFalse(video.exists())
+            self.assertEqual(video.with_suffix(".mp4.jpg").read_bytes(), b"original")
+        self.assertTrue((self.folder / "preview.gif").exists())
+        self.assertEqual(len(library._tasks), 3)
+
+    def test_unfinished_movie_and_failure_do_not_block_other_codes(self):
+        marker = self.files[1].with_suffix(".mp4.!qB")
+        marker.touch()
+        self.fail.add(self.codes[0])
+        self.assertEqual(self.scan(1000), 0)
+        self.assertEqual(self.scan(1300), 2)
+        self.assertEqual([v.exists() for v in self.files], [True, True, False])
+        marker.unlink()
+        self.assertEqual(self.scan(1301), 0)
+        self.assertEqual(self.scan(1601), 1)
+        self.assertFalse(self.files[1].exists())
+        self.fail.clear()
+        self.assertEqual(self.scan(1602, True), 0)
+        self.assertEqual(self.scan(1902, True), 1)
+        self.assertEqual(len(list(self.output.rglob("*.mp4"))), 3)
+
+    def test_unknown_marker_blocks_all_and_changing_movie_only_delays_itself(self):
+        marker = self.folder / "unknown.tmp"
+        marker.touch()
+        self.scan(1000)
+        self.assertEqual(self.scan(1300), 0)
+        marker.unlink()
+        self.assertEqual(self.scan(1301), 0)
+        self.files[0].write_bytes(b"growing")
+        self.assertEqual(self.scan(1601), 2)
+        self.assertTrue(self.files[0].exists())
+
+    def test_shared_downloader_task_still_requires_completion(self):
+        task = {"name": self.folder.name, "completed": False, "progress": 0.5}
+        with mock.patch.object(library, "_download_state_snapshot", return_value=(True, [task])):
+            self.assertEqual(self.scan(1000), 0)
+            self.assertEqual(self.scan(1600, True), 0)
+            task["completed"] = True
+            self.assertEqual(self.scan(1601), 3)
+        self.assertEqual(len(list(self.output.rglob("*.mp4"))), 3)
+
+    def test_copy_skips_existing_movie_and_repeated_scan(self):
+        self.config["archive_mode"] = "copy"
+        code = self.codes[0]
+        existing = self.output / code / (code + ".mp4")
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(self.files[0].read_bytes())
+        self.scan(1000)
+        self.assertEqual(self.scan(1300), 2)
+        self.assertEqual(self.scan(1600), 0)
+        self.assertEqual(len(list(self.output.rglob("*.mp4"))), 3)
+        self.assertTrue(all(video.exists() for video in self.files))
+
+    def test_nested_collection_preserves_same_code_segments_during_move(self):
+        nested = self.folder / "batch"
+        nested.mkdir()
+        for name in ("ABC-123-CD1", "ABC-123-CD2", "XYZ-456_1080p"):
+            (nested / (name + ".mp4")).write_bytes(name.encode())
+        self.scan(1000)
+        self.assertEqual(self.scan(1300), 6)
+        dest = self.output / "ABC-123"
+        self.assertEqual({p.name.lower() for p in dest.glob("*.mp4")},
+                         {"abc-123-cd1.mp4", "abc-123-cd2.mp4"})
+        self.assertTrue((self.output / "XYZ-456" / "XYZ-456.mp4").is_file())
+
+    def test_quality_suffixes_and_fc2_separators(self):
+        for stem, expected in [("ABC-123_4K_60fps", "ABC-123"), ("XYZ-456_1080p", "XYZ-456"),
+                               ("FC22643836_4K", self.codes[0]), ("高清_FC2_PPV_2643836_4K", self.codes[0])]:
+            self.assertEqual(library._code_from_name(stem), expected)
 
 
 class ScrapeDirectoryTests(unittest.TestCase):

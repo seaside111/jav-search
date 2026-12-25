@@ -1854,7 +1854,7 @@ class VideoClassificationTests(unittest.TestCase):
             self.assertEqual(library._part_suffix(videos[2], "ABC-123", str(root),
                                                    min_bytes=100, keep_bytes=500), "")
 
-    def test_multipart_rejects_mixed_code_effective_videos(self):
+    def test_multipart_groups_explicit_codes_inside_collection(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             first = root / "ABC-123-A.mp4"
@@ -1863,6 +1863,10 @@ class VideoClassificationTests(unittest.TestCase):
             for video in (first, second, other):
                 video.write_bytes(b"x" * 1000)
             self.assertEqual(library._part_suffix(first, "ABC-123", str(root),
+                                                   min_bytes=100, keep_bytes=500), "-cd1")
+            self.assertEqual(library._part_suffix(second, "ABC-123", str(root),
+                                                   min_bytes=100, keep_bytes=500), "-cd2")
+            self.assertEqual(library._part_suffix(other, "XYZ-999", str(root),
                                                    min_bytes=100, keep_bytes=500), "")
 
     def test_incomplete_qbittorrent_segment_is_not_multipart_evidence(self):
