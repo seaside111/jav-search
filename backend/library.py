@@ -1041,32 +1041,20 @@ def _is_hard_subtitle_video(video_path: Path, code: str) -> bool:
     return bool(re.fullmatch(pattern, video_path.stem, re.IGNORECASE))
 
 
-def _has_external_subtitle(video_path: Path) -> bool:
-    """Match only a sidecar subtitle with the exact video stem.
-
-    A random subtitle elsewhere in a torrent directory must not mark every
-    video.  ``.idx`` is accepted together with its usual ``.sub`` companion;
-    either exact-stem file is sufficient to identify an external subtitle.
-    """
+def _matches_subtitle(video_path: Path, item: Path) -> bool:
+    if item.suffix.casefold() not in SUBTITLE_EXTS:
+        return False
     stem = video_path.stem.casefold()
-    language_suffix = re.compile(
-        r"^(?:[a-z]{2,3}(?:[-_][a-z]{2,4})?|chs?|cht|sc|tc)"
-        r"(?:[._-](?:forced|sdh|full|default))?$",
-        re.IGNORECASE,
-    )
+    name = item.stem.casefold()
+    return name == stem or (name.startswith(stem + ".") and bool(re.fullmatch(
+        r"(?:[a-z]{2,3}(?:[-_][a-z]{2,4})?|chs?|cht|sc|tc)(?:[._-](?:forced|sdh|full|default))?",
+        name[len(stem) + 1:])))
+
+
+def _has_external_subtitle(video_path: Path) -> bool:
     try:
-        return any(
-            item.is_file()
-            and item.suffix.casefold() in SUBTITLE_EXTS
-            and (
-                item.stem.casefold() == stem
-                or (
-                    item.stem.casefold().startswith(stem + ".")
-                    and language_suffix.fullmatch(item.stem[len(stem) + 1:])
-                )
-            )
-            for item in video_path.parent.iterdir()
-        )
+        return any(_matches_subtitle(video_path, item) and item.is_file()
+                   for item in video_path.parent.iterdir())
     except OSError:
         return False
 
@@ -3607,16 +3595,19 @@ def _archive_file(video_path: Path, output_dir: str, code: str,
     # 3) 默认仍将演员头像随影片归档；用户可只保留全局缓存，从而不在
     # 每部影片目录创建 actors。Emby API 会从内部暂存的本地图片读取字节。
     if keep_actor_images:
-        actor_roots = [folder / "actors", folder / ".actors"]
-        if sidecar_dir:
-            actor_roots = [Path(sidecar_dir) / "actors", Path(sidecar_dir) / ".actors"] + actor_roots
-        for actors_src in actor_roots:
-          if actors_src.is_dir():
+        # An isolated stage belongs to this movie. Never merge the collection's
+        # shared actor directory into every title. Legacy single-folder scrapes
+        # still use the local actors/.actors layout.
+        actor_base = Path(sidecar_dir) if sidecar_dir else folder
+        for actors_src in (actor_base / "actors", actor_base / ".actors"):
+            if actors_src.is_symlink() or not actors_src.is_dir():
+                continue
             actors_dst = target_dir / "actors"
-            actors_dst.mkdir(parents=True, exist_ok=True)
             for actor_img in actors_src.iterdir():
-                if not actor_img.is_file():
+                if (actor_img.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}
+                        or actor_img.is_symlink() or not actor_img.is_file()):
                     continue
+                actors_dst.mkdir(parents=True, exist_ok=True)
                 if _transfer(actor_img, actors_dst / actor_img.name, sub_mode):
                     done.append(f"actors/{actor_img.name}")
 
@@ -3643,7 +3634,7 @@ def _archive_file(video_path: Path, output_dir: str, code: str,
     reported_files = done + sorted(refreshed_names)
     _log(f"归档（{how}）：{len(reported_files)} 个文件 → {target_dir} （{', '.join(reported_files)}）")
     return {"archived": bool(done or reuse_video or refreshed_names), "moved_original": video_source_removed,
-            "target_dir": str(target_dir), "files": done}
+            "target_dir": str(target_dir), "video_name": video_name, "files": done}
 
 
 def _archive_roots(config: dict) -> set[Path]:
@@ -3656,6 +3647,75 @@ def _archive_roots(config: dict) -> set[Path]:
 def _overlaps_archive(path: Path, roots: set[Path]) -> bool:
     path = path.resolve()
     return any(path == root or path in root.parents or root in path.parents for root in roots)
+
+
+_LOOSE_IMAGES = {
+    ".gif": "archive_loose_gif", ".jpg": "archive_loose_jpg", ".jpeg": "archive_loose_jpg",
+    ".png": "archive_loose_png_webp", ".webp": "archive_loose_png_webp",
+}
+
+
+def _apply_archive_rules(video: Path, result: dict, config: dict) -> None:
+    """Only handle additional files after the archive transaction has succeeded."""
+    if not result.get("archived") or result.get("source_is_target") or not result.get("video_name"):
+        return
+    moving = config.get("archive_mode") == "move" and result.get("moved_original")
+    thumbnail = config.get("archive_thumbnail", "keep")
+    subtitle = config.get("archive_subtitle", "keep")
+    cleanup = moving and any(config.get(k) == "delete" for k in _LOOSE_IMAGES.values())
+    if not cleanup and thumbnail == subtitle == "keep":
+        return
+    try:
+        parent = video.parent
+        watch = config.get("scrape_watch_dir") or ""
+        target = Path(result["target_dir"]) / result["video_name"]
+        roots = _archive_roots(config)
+        if (not watch or parent.is_symlink() or target.is_symlink() or not target.is_file()
+                or not _under_any(target, roots)
+                or not _under_any(parent, {Path(watch).resolve()})
+                or _under_any(parent, roots)):
+            return
+        entries = list(parent.iterdir())
+        # Shared images belong to the whole download, never to a single title.
+        # Do not clean the watch root, nested downloads or incomplete batches.
+        loose = (cleanup and parent.resolve() != Path(watch).resolve()
+                 and not _overlaps_archive(parent, roots)
+                 and not any(p.suffix.lower() in VIDEO_EXTS or
+                             (p.is_dir() and p.name not in {".jav-search-sidecars", "@eaDir"}) for p in entries)
+                 and not _has_download_artifact(parent))
+        for src in entries:
+            ext = src.suffix.lower()
+            if (src.name.startswith(".") or src.is_symlink() or not src.is_file()
+                    or src.name.lower().endswith(_INCOMPLETE_MARKERS)):
+                continue
+            if ext in _LOOSE_IMAGES and src.stem == video.name:
+                action = thumbnail
+                dst = target.with_name(target.name + src.suffix)
+            elif _matches_subtitle(video, src):
+                action = subtitle if subtitle in ("copy", "move") else "keep"
+                dst = target.with_name(target.stem + src.name[len(video.stem):])
+            elif (loose and ext in _LOOSE_IMAGES and Path(src.stem).suffix.lower() not in VIDEO_EXTS
+                  and src.stem.lower() not in {"poster", "fanart", "folder", "cover", "banner", "logo",
+                                              "backdrop", "landscape", "thumb", "clearlogo", "discart"}
+                  and not src.stem.lower().endswith(("-poster", "-fanart", "-thumb"))
+                  and not _code_from_name(src.stem)):
+                action = config.get(_LOOSE_IMAGES[ext], "keep")
+                if action != "delete":
+                    continue
+            else:
+                continue
+            if action == "delete" and moving:
+                try:
+                    src.unlink()
+                    _log(f"已按归档设置删除图片：{src}")
+                except OSError as exc:
+                    _log(f"图片清理失败：{src}（{exc}）")
+            elif action in ("copy", "move"):
+                mode = "move" if moving and action == "move" else "copy"
+                if not _transfer(src, dst, mode):
+                    _log(f"附属文件未归档，原件已保留：{src}")
+    except (OSError, RuntimeError) as exc:
+        _log(f"附属文件处理已停止：{video}（{exc}）")
 
 
 def _cleanup_stage(stage: Path, video: Path, code: str, config: dict, target: Path):
@@ -3674,6 +3734,11 @@ def _cleanup_stage(stage: Path, video: Path, code: str, config: dict, target: Pa
         for entry in entries:
             entry.unlink(missing_ok=True)
         stage.rmdir()
+        if stage.parent == video.parent / ".jav-search-sidecars" and not stage.parent.is_symlink():
+            try:
+                stage.parent.rmdir()  # Only remove the empty staging container.
+            except OSError:
+                pass
         _log(f"已清理刮削暂存目录：{stage}")
     except (OSError, RuntimeError) as exc:
         _log(f"刮削暂存目录清理已停止：{stage}（{exc}）")
@@ -4080,6 +4145,7 @@ async def _process_completed_file(video_path: Path, config: dict,
                 _log(mv["error"])
             else:
                 _cleanup_stage(Path(sidecar_dir), video_path, code, config, Path(mv["target_dir"]))
+        _apply_archive_rules(video_path, mv, config)
         record["moved"] = mv.get("archived", False)
         record["archive_error"] = mv.get("error", "")
         record["archive_mode"] = mode
@@ -4096,7 +4162,7 @@ async def _process_completed_file(video_path: Path, config: dict,
                 record["emby_updated"] = 0
                 record["emby_message"] = f"Emby 定向同步异常：{e}"
                 _log(record["emby_message"])
-        if mv.get("moved_original"):
+        if mv.get("moved_original") and config.get("archive_remove_empty", True):
             _cleanup_source(src_parent, watch_dir, min_bytes, keep_bytes, config)
     elif not output_dir:
         _log(f"未配置归档目录，仅刮削未归档：{video_path.name}")
@@ -5003,6 +5069,9 @@ async def api_scrape_single(req: ScrapeRequest):
             else:
                 stage = Path(result.get("sidecar_dir") or video_path.parent)
                 _cleanup_stage(stage, video_path, code, config, Path(mv["target_dir"]))
+        _apply_archive_rules(video_path, mv, config)
+        if mv.get("moved_original") and config.get("archive_remove_empty", True) and config.get("scrape_watch_dir"):
+            _cleanup_source(video_path.parent, Path(config["scrape_watch_dir"]), 0, config=config)
         result["moved"] = mv.get("archived", False)
         result["moved_original"] = mv.get("moved_original", False)
         result["target_dir"] = mv.get("target_dir", "")

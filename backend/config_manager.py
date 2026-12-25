@@ -106,6 +106,12 @@ DEFAULT_CONFIG = {
     "scrape_translate_provider": "",     # 刮削翻译服务，留空用默认翻译服务
     "scrape_move_on_fail": False,        # 兼容旧配置；主要文件失败时始终保留源视频
     # 刮削归档统一：监控目录中的成品按同一套规则写入媒体库目录。
+    "archive_thumbnail": "keep",
+    "archive_subtitle": "keep",
+    "archive_loose_gif": "keep",
+    "archive_loose_jpg": "keep",
+    "archive_loose_png_webp": "keep",
+    "archive_remove_empty": True,
     "archive_mode": "hardlink",          # hardlink | copy | move —— 监控孤儿下载的归档方式：
                                          #   hardlink/copy 保留原文件；move 移动并清理原下载目录。
                                          #   hardlink/copy 保留原文件；move 移走后安全清理空目录

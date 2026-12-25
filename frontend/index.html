@@ -367,6 +367,10 @@
   .panel-body { padding: 24px; display: flex; flex-direction: column; gap: 24px; flex: 1; }
   .setting-group { display: flex; flex-direction: column; gap: 12px; }
   .setting-group h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px; color: var(--text-dim); border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  .file-rules { display:grid; gap:10px; padding:12px; border:1px solid var(--border); border-radius:9px; }
+  .file-rule { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; align-items:center; font-size:13px; }
+  .file-rule select { min-width:0; }
+  @media(max-width:520px) { .file-rule { grid-template-columns:1fr; gap:4px; } }
   .setting-row { display: flex; flex-direction: column; gap: 5px; }
   .setting-label { font-size: 13px; color: var(--text-muted); }
   .setting-input { background: var(--bg-card); border: 1px solid var(--border); border-radius: 7px; color: var(--text-main); padding: 9px 12px; font-family: 'Noto Sans SC', sans-serif; font-size: 13px; outline: none; width: 100%; transition: border-color .2s; }
@@ -661,7 +665,7 @@
     </select>
     <button class="btn" id="searchBtn" onclick="doSearch()">搜索</button>
   </div>
-  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.11</div>
+  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.12</div>
   <button class="btn-icon" onclick="openTasks()">任务</button>
   <button class="btn-icon" onclick="openSettings()">
     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -1195,9 +1199,17 @@
             <select class="setting-input" id="cfgArchiveMode">
               <option value="hardlink">硬链接（保留原文件，同卷不占空间）</option>
               <option value="copy">复制（保留原文件，占双倍空间）</option>
-              <option value="move">移动（原文件移走、清空下载目录）</option>
+              <option value="move">移动（归档成功后移走源视频）</option>
             </select>
-            <span class="setting-hint">监控目录文件的归档方式；硬链接/复制会保留下载文件，移动会移走原文件并在安全时清理空目录。</span>
+            <span class="setting-hint">硬链接和复制保留源视频。移动模式可按下方规则清理文件。</span>
+          </div>
+          <div class="setting-row file-rules">
+            <strong class="setting-label">附属文件与下载目录清理</strong>
+            <span class="setting-hint">适用于所有监控目录的新归档。开启刮削后，影片、同名 NFO、poster.jpg 和 fanart.jpg 为基本文件。演员头像按下方独立设置处理。</span>
+            <div id="archiveFileRules" style="display:grid;gap:10px"></div>
+            <span class="setting-hint">缩略图按完整视频名匹配，如 影片.mp4.jpg。字幕支持同名和语言后缀。其余散图仅在子目录内视频全部移走后清理，跳过监控根目录、带番号的图片和封面，不递归删除。</span>
+            <label class="source-chk"><input type="checkbox" id="cfgArchiveRemoveEmpty" checked> 移走视频后删除空的下载子目录</label>
+            <span class="setting-hint" id="archiveRulesHint" aria-live="polite"></span>
           </div>
           <div class="setting-row">
             <label class="source-chk" style="font-size:13px">
@@ -1214,7 +1226,7 @@
             <label class="setting-label">静置判定（秒）</label>
             <input class="setting-input" id="cfgScrapeSettle" type="number" value="300" min="300" max="3600" step="30">
             <!-- 非 qB/TR 文件需同时满足静置时间与连续稳定检查；匹配到的 qB/TR 任务以 API 完成状态为准。 -->
-            <span class="setting-hint">仅用于<b>不属于 qBittorrent/Transmission 任务的文件</b>（含迅雷和手动放入）。同一下载目录内所有视频必须整体连续稳定，任一段仍写入时不会刮削、归档或删除；安全下限为 300 秒。</span>
+            <span class="setting-hint">仅用于<b>不属于 qBittorrent/Transmission 任务的文件</b>（含迅雷和手动放入）。合集按明确番号分别检查稳定性，同一组内任一段仍写入时需继续等待；安全下限为 300 秒。</span>
           </div>
           <div class="setting-row">
             <label class="setting-label">最小文件大小（MB）</label>
@@ -3253,6 +3265,57 @@ function updateFc2LatestLimit() {
   return fc2LatestCaps.legacy;
 }
 
+const archiveRules = [
+  ['archive_thumbnail','视频同名缩略图',['keep','copy','move','delete']],
+  ['archive_subtitle','外挂字幕',['keep','copy','move']],
+  ['archive_loose_gif','散图 · GIF',['keep','delete']],
+  ['archive_loose_jpg','散图 · JPG / JPEG',['keep','delete']],
+  ['archive_loose_png_webp','散图 · PNG / WebP',['keep','delete']],
+];
+const archiveActions = {keep:'原处保留，不归档', copy:'复制到归档目录', move:'移入归档目录', delete:'删除原图，不归档'};
+let savedDeletionRules = new Set();
+function archiveDeletions(cfg) {
+  return archiveRules.filter(([key]) => cfg.archive_mode === 'move' && cfg[key] === 'delete').map(([,label]) => label);
+}
+function renderArchiveRules(cfg) {
+  savedDeletionRules = new Set(archiveDeletions(cfg));
+  const box = document.getElementById('archiveFileRules');
+  box.replaceChildren();
+  for (const [key,label,options] of archiveRules) {
+    const row = document.createElement('label');
+    row.className = 'file-rule';
+    row.textContent = label;
+    const select = document.createElement('select');
+    select.className = 'setting-input';
+    select.id = key;
+    for (const option of options) select.add(new Option(archiveActions[option], option));
+    select.value = options.includes(cfg[key]) ? cfg[key] : 'keep';
+    select.onchange = updateArchiveRules;
+    row.append(select);
+    box.append(row);
+  }
+  document.getElementById('cfgArchiveRemoveEmpty').checked = cfg.archive_remove_empty !== false;
+  document.getElementById('cfgArchiveMode').onchange = updateArchiveRules;
+  updateArchiveRules();
+}
+function updateArchiveRules() {
+  const moving = document.getElementById('cfgArchiveMode').value === 'move';
+  let deleting = false;
+  for (const [key] of archiveRules) {
+    const select = document.getElementById(key);
+    for (const option of select.options) option.disabled = !moving && ['move','delete'].includes(option.value);
+    if (!moving && select.value === 'move') select.value = 'copy';
+    if (!moving && select.value === 'delete') select.value = 'keep';
+    select.disabled = !moving && key.startsWith('archive_loose_');
+    deleting ||= select.value === 'delete';
+  }
+  document.getElementById('cfgArchiveRemoveEmpty').disabled = !moving;
+  const hint = document.getElementById('archiveRulesHint');
+  hint.style.color = deleting ? 'var(--red)' : '';
+  hint.textContent = deleting ? '删除原图不可撤销。请确认上方选择的图片类型。' :
+    moving ? '仅在视频成功移走后执行清理。' : '复制或硬链接模式下，附属文件只可保留或复制。';
+}
+
 async function openSettings() {
   closeTasks();
   document.getElementById('settingsPage').classList.add('active');
@@ -3354,6 +3417,7 @@ async function openSettings() {
     document.getElementById('cfgScrapeTranslate').checked = cfg.scrape_translate_enabled !== false;
     document.getElementById('cfgScrapeMoveOnFail').checked = false;
     document.getElementById('cfgArchiveMode').value = ['hardlink','copy','move'].includes(cfg.archive_mode) ? cfg.archive_mode : 'hardlink';
+    renderArchiveRules(cfg);
     document.getElementById('cfgArchiveByMonth').checked = cfg.archive_by_month !== false;
     document.getElementById('cfgScrapeMetaEnabled').checked = cfg.scrape_meta_enabled !== false;
     document.getElementById('cfgScrapeOrganizeEnabled').checked = cfg.scrape_organize_enabled !== false;
@@ -4110,6 +4174,9 @@ async function saveSettings(refreshMonitor = true) {
     scrape_move_on_fail: false,
     // 统一归档设置
     archive_mode: document.getElementById('cfgArchiveMode').value,
+    ...Object.fromEntries(archiveRules.filter(([key]) => document.getElementById(key))
+      .map(([key]) => [key, document.getElementById(key).value])),
+    archive_remove_empty: document.getElementById('cfgArchiveRemoveEmpty').checked,
     archive_by_month: document.getElementById('cfgArchiveByMonth').checked,
     scrape_meta_enabled: document.getElementById('cfgScrapeMetaEnabled').checked,
     scrape_organize_enabled: document.getElementById('cfgScrapeOrganizeEnabled').checked,
@@ -4138,6 +4205,9 @@ async function saveSettings(refreshMonitor = true) {
     emby_actor_sync_enabled: document.getElementById('cfgEmbyActorSync').checked,
     archive_enabled: document.getElementById('cfgArchiveEnabled').checked,
   };
+  const deletions = archiveDeletions(payload);
+  if (deletions.some(label => !savedDeletionRules.has(label)) &&
+      !confirm('移动归档成功后，将永久删除以下原图：' + deletions.join('、') + '。确认保存？')) return false;
   const msg = document.getElementById('saveMsg');
   msg.style.color = 'var(--text-muted)';
   msg.textContent = '保存中…';
@@ -4148,6 +4218,7 @@ async function saveSettings(refreshMonitor = true) {
     });
     const data = await safeJson(resp);
     if (data.success) {
+      savedDeletionRules = new Set(deletions);
       const latestSourcesChanged = JSON.stringify(configuredLatestSources) !== JSON.stringify(payload.latest_sources);
       const latestJavdbSettingsChanged = payload.latest_sources.includes('javdb') &&
         (configuredLatestJavdbLimit !== payload.latest_limits.javdb ||
@@ -4687,7 +4758,7 @@ async function checkVersion() {
   try {
     const resp = await fetch(`${API}/api/version`, { cache: 'no-store' });
     const d = await safeJson(resp);
-      chip.textContent = 'v' + (d.current || '1.4.7.11');
+      chip.textContent = 'v' + (d.current || '1.4.7.12');
     if (d.update_available && d.latest) {
       chip.classList.add('has-update', 'clickable');
       chip.title = `发现新版本 ${d.latest}（当前 v${d.current}）— 点击查看`;

@@ -47,8 +47,8 @@ _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.11"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.11"
+    _IMAGE_VERSION = "1.4.7.12"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.12"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -319,6 +319,12 @@ class ConfigUpdateRequest(BaseModel):
     scrape_translate_provider: Optional[str] = None
     scrape_move_on_fail: Optional[bool] = None
     # 统一归档设置
+    archive_thumbnail: Optional[Literal["keep", "copy", "move", "delete"]] = None
+    archive_subtitle: Optional[Literal["keep", "copy", "move"]] = None
+    archive_loose_gif: Optional[Literal["keep", "delete"]] = None
+    archive_loose_jpg: Optional[Literal["keep", "delete"]] = None
+    archive_loose_png_webp: Optional[Literal["keep", "delete"]] = None
+    archive_remove_empty: Optional[bool] = None
     archive_mode: Optional[str] = None        # hardlink | copy | move
     archive_by_month: Optional[bool] = None
     scrape_meta_enabled: Optional[bool] = None   # 刮削总开关：改名番号+写NFO/封面

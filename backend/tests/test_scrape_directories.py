@@ -57,6 +57,11 @@ class CollectionTests(unittest.TestCase):
         return asyncio.run(library._scan_once(self.config, force_retry=force))
 
     def test_three_fc2_movies_have_independent_archives(self):
+        for name in ("actors", ".actors", "extrafanart"):
+            shared = self.folder / name
+            shared.mkdir()
+            (shared / "unrelated.jpg").write_bytes(b"shared")
+        (self.folder / "sample.png").write_bytes(b"extra")
         self.assertEqual(self.scan(1000), 0)
         self.assertEqual(self.scan(1300), 3)
         for video, code in zip(self.files, self.codes):
@@ -64,10 +69,26 @@ class CollectionTests(unittest.TestCase):
             self.assertEqual((dest / (code + ".mp4")).read_bytes(), video.stem.encode())
             for name in (code + ".nfo", "poster.jpg", "fanart.jpg"):
                 self.assertEqual((dest / name).read_bytes(), code.encode())
+            self.assertEqual({p.name for p in dest.iterdir()},
+                             {code + ".mp4", code + ".nfo", "poster.jpg", "fanart.jpg"})
             self.assertFalse(video.exists())
             self.assertEqual(video.with_suffix(".mp4.jpg").read_bytes(), b"original")
         self.assertTrue((self.folder / "preview.gif").exists())
         self.assertEqual(len(library._tasks), 3)
+
+    def test_archive_only_uses_current_movie_portraits(self):
+        stage = library._flat_sidecar_dir(self.files[0], self.codes[0], self.config)
+        portraits = stage / "actors"
+        portraits.mkdir(parents=True)
+        (portraits / "Actor.jpg").write_bytes(b"local portrait")
+        (portraits / "preview.gif").write_bytes(b"animation")
+        (portraits / "readme.txt").write_bytes(b"text")
+        self.scan(1000)
+        self.assertEqual(self.scan(1300), 3)
+        target = self.output / self.codes[0] / "actors"
+        self.assertEqual(list(target.iterdir()), [target / "Actor.jpg"])
+        self.assertEqual((target / "Actor.jpg").read_bytes(), b"local portrait")
+        self.assertFalse((self.output / self.codes[1] / "actors").exists())
 
     def test_unfinished_movie_and_failure_do_not_block_other_codes(self):
         marker = self.files[1].with_suffix(".mp4.!qB")
@@ -128,6 +149,88 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual({p.name.lower() for p in dest.glob("*.mp4")},
                          {"abc-123-cd1.mp4", "abc-123-cd2.mp4"})
         self.assertTrue((self.output / "XYZ-456" / "XYZ-456.mp4").is_file())
+
+    def test_move_rules_remove_thumbnails_and_only_selected_loose_images(self):
+        self.config.update(archive_thumbnail="delete", archive_loose_gif="delete",
+                           archive_loose_jpg="delete", archive_subtitle="move")
+        for name in ("extra.JPG", "keep.webp", "poster.jpg", "sample-poster.jpg", "XYZ-123.jpg"):
+            (self.folder / name).write_bytes(b"image")
+        sub = self.files[0].with_suffix(".zh-CN.srt")
+        sub.write_bytes(b"caption")
+        self.scan(1000)
+        self.assertEqual(self.scan(1300), 3)
+        self.assertFalse(sub.exists())
+        self.assertEqual((self.output / self.codes[0] / (self.codes[0] + ".zh-CN.srt")).read_bytes(), b"caption")
+        self.assertEqual({p.name for p in self.folder.iterdir()},
+                         {"keep.webp", "poster.jpg", "sample-poster.jpg", "XYZ-123.jpg"})
+
+    def test_failed_movie_preserves_shared_images_and_its_thumbnail(self):
+        self.config.update(archive_thumbnail="delete", archive_loose_gif="delete")
+        self.fail.add(self.codes[0])
+        self.scan(1000)
+        self.scan(1300)
+        self.assertTrue((self.folder / "preview.gif").is_file())
+        self.assertTrue(self.files[0].with_suffix(".mp4.jpg").is_file())
+        self.assertFalse(self.files[1].with_suffix(".mp4.jpg").exists())
+
+    def test_non_move_never_removes_images_or_subtitles(self):
+        self.config.update(archive_mode="hardlink", archive_thumbnail="move",
+                           archive_loose_gif="delete", archive_subtitle="copy")
+        sub = self.files[0].with_suffix(".ass")
+        sub.write_bytes(b"caption")
+        self.scan(1000)
+        self.scan(1300)
+        self.assertTrue((self.folder / "preview.gif").is_file())
+        self.assertTrue(sub.is_file())
+        for code, video in zip(self.codes, self.files):
+            self.assertTrue(video.with_suffix(".mp4.jpg").is_file())
+            self.assertTrue((self.output / code / (code + ".mp4.jpg")).is_file())
+        self.assertTrue((self.output / self.codes[0] / (self.codes[0] + ".ass")).is_file())
+
+    def test_clean_empty_download_folder_is_optional(self):
+        self.config.update(archive_thumbnail="move", archive_loose_gif="delete", archive_remove_empty=False)
+        self.scan(1000)
+        self.scan(1300)
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual(len(list(self.output.rglob("*.mp4.jpg"))), 3)
+
+    def test_cleanup_never_removes_loose_watch_root_images(self):
+        root_image = self.watch / "holiday.jpg"
+        root_image.write_bytes(b"photo")
+        target = self.output / "movie.mp4"
+        self.output.mkdir()
+        target.write_bytes(b"film")
+        library._apply_archive_rules(self.watch / "movie.mp4", dict(
+            archived=True, moved_original=True, target_dir=str(self.output), video_name=target.name),
+            {**self.config, "archive_loose_jpg": "delete"})
+        self.assertTrue(root_image.exists())
+
+    def test_manual_archive_rules_and_destination_collision(self):
+        self.config.update(archive_thumbnail="move", archive_loose_gif="delete")
+        target = self.output / self.codes[0] / (self.codes[0] + ".mp4.jpg")
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"existing")
+        with mock.patch.object(library, "load_config", return_value=self.config):
+            result = asyncio.run(library.api_scrape_single(library.ScrapeRequest(
+                filepath=str(self.files[0]), move=True)))
+        self.assertTrue(result["moved_original"])
+        self.assertEqual(target.read_bytes(), b"existing")
+        self.assertEqual(self.files[0].with_suffix(".mp4.jpg").read_bytes(), b"original")
+        self.assertTrue((self.folder / "preview.gif").is_file())
+
+    def test_archive_settings_roundtrip(self):
+        with mock.patch.object(config_manager, "CONFIG_PATH", self.watch.parent / "settings.json"):
+            self.assertEqual(config_manager.load()["archive_thumbnail"], "keep")
+            req = main.ConfigUpdateRequest(archive_thumbnail="copy", archive_loose_gif="delete",
+                                           archive_remove_empty=False, archive_subtitle="move")
+            self.assertTrue(asyncio.run(main.api_set_config(req, refresh_monitor=False))["success"])
+            cfg = config_manager.load()
+            self.assertEqual(cfg["archive_loose_gif"], "delete")
+            self.assertEqual(cfg["archive_thumbnail"], "copy")
+            self.assertEqual(cfg["archive_subtitle"], "move")
+            self.assertFalse(cfg["archive_remove_empty"])
+            with self.assertRaises(ValueError):
+                main.ConfigUpdateRequest(archive_subtitle="delete")
 
     def test_quality_suffixes_and_fc2_separators(self):
         for stem, expected in [("ABC-123_4K_60fps", "ABC-123"), ("XYZ-456_1080p", "XYZ-456"),
