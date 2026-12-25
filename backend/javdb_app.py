@@ -18,6 +18,7 @@ import config_manager
 
 LATEST_APP_TIMEOUT = 5.0
 APP_PAGE_SIZE = 20
+SEARCH_PAGE_SIZE = 60
 UPGRADE_RETRY_SECONDS = 300
 _upgrade_until = 0.0
 _request_lock = Lock()
@@ -267,6 +268,27 @@ def fetch_latest(max_results: int, *, zone: str = "censored", page: int = 1, dia
             "access_restricted": "access_restricted",
         }.get(result.get("status"), "unavailable")
     return _movie_page(result, limit)
+
+
+def search_page(query: str, zone: str, page: int, limit: int) -> tuple[list[dict], dict]:
+    session = load_session()
+    if not session:
+        return [], {"search_error": "login_required"}
+    result = _request("search", session, query=query, zone=zone, page=page, limit=limit,
+                      timeout=LATEST_APP_TIMEOUT)
+    raw = result.get("movies")
+    if result.get("status") != "ok" or not isinstance(raw, list):
+        return [], {"search_error": "unavailable"}
+    # A smaller server-side cap can look like a final page. Allow a manual
+    # continuation unless the response explicitly ends the list or is empty.
+    more = result.get("has_more")
+    pages = result.get("total_pages")
+    if not isinstance(more, bool):
+        more = page < pages if type(pages) is int and pages > 0 else True
+    movies = _movie_page(result, len(raw))
+    ids = sorted(movie["id"] for movie in movies)
+    fingerprint = hashlib.sha256(json.dumps(ids).encode()).hexdigest() if ids else ""
+    return movies, {"page": page, "has_more": bool(raw) and more, "page_key": fingerprint}
 
 
 def fetch_search(query: str, max_results: int, *, zone: str = "all") -> list[dict]:

@@ -661,7 +661,7 @@
     </select>
     <button class="btn" id="searchBtn" onclick="doSearch()">搜索</button>
   </div>
-  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.9</div>
+  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.10</div>
   <button class="btn-icon" onclick="openTasks()">任务</button>
   <button class="btn-icon" onclick="openSettings()">
     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -895,7 +895,7 @@
           <div class="setting-row">
             <label class="setting-label">搜索结果上限（条）</label>
             <input class="setting-input" id="cfgMaxResults" type="number" value="300" min="12" max="500" step="12">
-            <span class="setting-hint">每个来源请求不超过此数量，多来源合并后的最终结果也按此数量截断，最高 500。详情在点开时按需加载。</span>
+            <span class="setting-hint">单选 JavDB API 时按需翻页，累计显示的结果受此上限限制。多来源合并后也按此数量截断，最高 500 条。</span>
           </div>
           <div class="setting-row">
             <label class="source-chk" style="font-size:13px">
@@ -1604,6 +1604,70 @@ document.getElementById('searchHistory').addEventListener('click', event => {
   doSearch();
 });
 
+let appSearch = null;
+
+function checkSearchResponse(data) {
+  if (data.success) return;
+  const messages = {
+    login_required: 'JavDB App 尚未登录', session_expired: 'JavDB App 会话已失效',
+    access_restricted: appRestrictedMessage, upgrade_required: 'JavDB App 接口已变更',
+  };
+  throw new Error(messages[data.javdb_app_status] || data.detail || '搜索失败，请稍后重试');
+}
+
+function updateAppSearchStatus(s, note = '') {
+  const ending = currentResults.length >= s.limit ? '已达搜索上限' :
+    !s.more ? '已到末页' : '翻到最后一页可继续加载';
+  document.getElementById('statusText').textContent =
+    `JavDB API · ${s.label} · 已加载 ${currentResults.length} 条 · ${note || ending}`;
+}
+
+async function loadNextSearchPage(s) {
+  if (s.busy || !s.more || javdbAppStatus) return;
+  const fromPage = currentPage, filter = activeSourceFilter;
+  s.busy = true;
+  s.error = false;
+  renderPagination(viewTotalPages());
+  try {
+    const resp = await fetch(`${API}/api/search`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({...s.params, page: s.page + 1}),
+    });
+    if (appSearch !== s || isHomeLatest) return;
+    const data = await safeJson(resp);
+    if (appSearch !== s || isHomeLatest) return;
+    checkSearchResponse(data);
+    const repeated = data.page_key && s.keys.has(data.page_key);
+    const start = currentResults.length;
+    for (const row of data.results) {
+      if (currentResults.length >= s.limit) break;
+      if (s.urls.has(row.url)) continue;
+      s.urls.add(row.url);
+      currentResults.push(row);
+    }
+    if (data.page_key) s.keys.add(data.page_key);
+    s.page++;
+    s.more = data.has_more && !repeated && currentResults.length < s.limit;
+    if (currentResults.length > start) s.starts.add(start);
+    rebuildView();
+    renderSourceFilter();
+    if (!currentResults.length && !s.more) {
+      document.getElementById('results').textContent = '没有找到匹配结果。';
+    }
+    const next = s.pages.findIndex(indices => indices[0] >= start);
+    if (next >= 0 && currentPage === fromPage && filter === activeSourceFilter) showPage(next + 1);
+    updateAppSearchStatus(s, repeated ? '接口返回重复页，已停止加载' :
+      next < 0 && s.more ? '本页没有新增匹配，可继续下一页' : '');
+  } catch (err) {
+    if (appSearch !== s || isHomeLatest) return;
+    s.error = true;
+    updateAppSearchStatus(s, javdbAppStatus ? err.message : err.message + '（失败结果可能缓存 60 秒）');
+  } finally {
+    s.busy = false;
+    if (appSearch === s && !isHomeLatest) renderPagination(viewTotalPages());
+  }
+}
+
 async function doSearch() {
   const query = document.getElementById('searchInput').value.trim();
   if (!query) { showToast('请输入搜索词'); return; }
@@ -1619,7 +1683,9 @@ async function doSearch() {
   const statusText = document.getElementById('statusText');
 
   isHomeLatest = false;
-  latestLoadToken++;            // 使仍在途的首页最新批次失效，避免其结果混入搜索
+  appSearch = null;
+  document.getElementById('pagination').innerHTML = '';
+  const token = ++latestLoadToken; // 使仍在途的首页最新批次失效，避免其结果混入搜索
   activeSourceFilter = null;
   btn.disabled = true;
   spinner.classList.add('active');
@@ -1634,7 +1700,8 @@ async function doSearch() {
       body: JSON.stringify({ query, mode, search_source }),
     });
     const data = await safeJson(resp);
-    if (!data.success) throw new Error(data.detail || '搜索失败');
+    if (token !== latestLoadToken) return;
+    checkSearchResponse(data);
     saveSearchHistory(query, mode);
     const modeLabel = { code:'番号', actor:'演员', keyword:'关键词', auto:'自动' }[data.mode] || data.mode;
     const appNote = javdbAppStatus === 'access_restricted' ? appRestrictedMessage :
@@ -1643,8 +1710,18 @@ async function doSearch() {
       javdbAppStatus === 'upgrade_required' ? 'JavDB App 接口已变更' : '详情点开后加载';
     const usesApp = configuredJavdbAppEnabled && (search_source === 'all' || search_source === 'javdb_api');
     statusText.innerHTML = `找到 <strong>${data.total}</strong> 条结果 · ${modeLabel} · ${SEARCH_SOURCES[search_source]}${usesApp ? ' · ' + appNote : ''}`;
+    if (search_source === 'javdb_api') {
+      appSearch = {
+        params: {query, mode: data.mode, search_source, max_results: data.max_results},
+        label: modeLabel, page: 1, more: data.has_more, limit: data.max_results,
+        keys: new Set([data.page_key]), urls: new Set(data.results.map(row => row.url)),
+        starts: new Set([0]), pages: [],
+      };
+    }
     renderResults(data.results);
+    if (appSearch) updateAppSearchStatus(appSearch);
   } catch (err) {
+    if (token !== latestLoadToken) return;
     statusText.innerHTML = `<span style="color:var(--red)">搜索出错：${escHtml(err.message)}</span>`;
     document.getElementById('results').innerHTML = `
       <div class="empty"><div class="big-icon">⚠️</div><h3>搜索失败</h3>
@@ -1669,7 +1746,9 @@ function renderResults(results) {
   const container = document.getElementById('results');
   if (!results || !results.length) {
     container.innerHTML = `<div class="empty"><div class="big-icon">🔍</div><h3>没有找到结果</h3><p>尝试换个搜索词，或检查代理是否配置正确</p></div>`;
-    document.getElementById('pagination').innerHTML = '';
+    rebuildView();
+    renderPagination(1);
+    if (appSearch?.more) container.textContent = '本页没有匹配结果，可继续查找下一页。';
     renderSourceFilter();
     return;
   }
@@ -1706,13 +1785,24 @@ function rebuildView() {
     return;
   }
   viewIndices = [];
+  if (appSearch) appSearch.pages = [];
+  let page = null;
   for (let i = 0; i < currentResults.length; i++) {
-    if (!activeSourceFilter || itemHasSource(currentResults[i], activeSourceFilter)) {
-      viewIndices.push(i);
+    // 新批次不回填已看过的半页，切换来源时也保留批次边界。
+    if (appSearch?.starts.has(i)) page = null;
+    if (activeSourceFilter && !itemHasSource(currentResults[i], activeSourceFilter)) continue;
+    viewIndices.push(i);
+    if (appSearch) {
+      if (!page || page.length === PAGE_SIZE) {
+        page = [];
+        appSearch.pages.push(page);
+      }
+      page.push(i);
     }
   }
 }
 function viewTotalPages() {
+  if (appSearch) return appSearch.pages.length || 1;
   const feed = activeHomeFeed();
   return feed ? feed.pages.length : Math.ceil(viewIndices.length / PAGE_SIZE) || 1;
 }
@@ -1883,6 +1973,7 @@ function renderPage(scroll = true) {
 
 // 列举某页的「主索引」（经过滤后；索引指向 currentResults，详情补全照旧按主索引）
 function pageIndices(p) {
+  if (appSearch) return appSearch.pages[p - 1] || [];
   const feed = activeHomeFeed();
   if (feed) return feed.pages[p - 1] || [];
   const start = (p - 1) * PAGE_SIZE;
@@ -2086,6 +2177,10 @@ function canAdvanceHomeFeed(feed) {
 }
 
 function gotoPage(p) {
+  if (appSearch && p === viewTotalPages() + 1) {
+    loadNextSearchPage(appSearch);
+    return;
+  }
   const feed = activeHomeFeed();
   if (feed && p === feed.pages.length + 1 && p === currentPage + 1) {
     if (canAdvanceHomeFeed(feed)) loadNextHomePage(feed);
@@ -2097,7 +2192,7 @@ function gotoPage(p) {
 function renderPagination(totalPages) {
   const pg = document.getElementById('pagination');
   const feed = activeHomeFeed();
-  if (totalPages <= 1 && !feed) { pg.innerHTML = ''; return; }
+  if (totalPages <= 1 && !feed && !appSearch?.more) { pg.innerHTML = ''; return; }
 
   let buttons = '';
   // 上一页
@@ -2119,8 +2214,9 @@ function renderPagination(totalPages) {
   }
 
   const atEnd = currentPage === totalPages;
-  const disabled = atEnd && !canAdvanceHomeFeed(feed);
-  const next = !atEnd || !feed ? '下一页 ›' : feed.busy ? '加载中…' :
+  const disabled = atEnd && (appSearch ? !appSearch.more || appSearch.busy || !!javdbAppStatus : !canAdvanceHomeFeed(feed));
+  const next = atEnd && appSearch ? (!appSearch.more ? '已到末页' : appSearch.busy ? '加载中…' :
+    javdbAppStatus ? '已暂停' : appSearch.error ? '重试下一页' : '下一页 ›') : !atEnd || !feed ? '下一页 ›' : feed.busy ? '加载中…' :
     disabled ? (appListsPaused() ? '已暂停' : '已到末页') :
     feed.error && feed.hasMore && !appListsPaused() ? '重试下一页' : '下一页 ›';
   buttons += `<button class="pg-btn" ${disabled?'disabled':''} onclick="gotoPage(${currentPage+1})">${next}</button>`;
@@ -2128,7 +2224,7 @@ function renderPagination(totalPages) {
   const cntLabel = activeSourceFilter
     ? `${viewIndices.length} 条（${escHtml(activeSourceFilter)}） / 共 ${currentResults.length} 条`
     : `${currentResults.length} 条`;
-  const pageLabel = feed ? `第 ${currentPage} 页，已加载 ${totalPages} 页` : `第 ${currentPage} / ${totalPages} 页`;
+  const pageLabel = feed || appSearch?.more ? `第 ${currentPage} 页，已加载 ${totalPages} 页` : `第 ${currentPage} / ${totalPages} 页`;
   pg.innerHTML = `<div class="pg-info">${pageLabel}，${cntLabel}</div><div class="pg-buttons">${buttons}</div>`;
 }
 
@@ -4252,6 +4348,7 @@ function tryRestoreLatest() {
     if (!configuredJavdbAppEnabled && configuredLatestSources.includes('fc2') && c.fc2Limit !== configuredLatestFc2Limit) return false;
     if (Date.now() - (c.ts || 0) > _LATEST_CACHE_TTL) return false;
     // 恢复状态
+    appSearch = null;
     isHomeLatest = true;
     resultsGeneration++;
     currentResults = c.results;
@@ -4434,6 +4531,7 @@ async function loadLatest() {
 
   // 新一轮加载：失效旧批次、重置状态
   const token = ++latestLoadToken;
+  appSearch = null;
   isHomeLatest = true;
   javdbLatestState = null;
   fc2LatestState = null;
@@ -4589,7 +4687,7 @@ async function checkVersion() {
   try {
     const resp = await fetch(`${API}/api/version`, { cache: 'no-store' });
     const d = await safeJson(resp);
-      chip.textContent = 'v' + (d.current || '1.4.7.9');
+      chip.textContent = 'v' + (d.current || '1.4.7.10');
     if (d.update_available && d.latest) {
       chip.classList.add('has-update', 'clickable');
       chip.title = `发现新版本 ${d.latest}（当前 v${d.current}）— 点击查看`;

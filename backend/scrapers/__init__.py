@@ -221,15 +221,24 @@ async def search(
     if not collected:
         return []
     if len(collected) == 1:
-        out = collected[0][1]
-        for it in out:
-            it.setdefault("sources", [it.get("source", "")])
-            it.setdefault("source_urls", {it.get("source", ""): it.get("url", "")})
-            candidate = _cover_candidate(it)
-            it.setdefault("cover_candidates", [candidate] if candidate else [])
-        return out[:max_results]
-
+        return _single_source_rows(collected[0][1], max_results)
     return _merge_lists(collected)[:max_results]
+
+
+async def search_app_page(query: str, mode: str, max_results: int, page: int):
+    rows, info = await javdb.app_search_rows(query, mode, max_results, page)
+    if mode == SEARCH_MODE_CODE:
+        rows = _exact_code_rows(rows, query)
+    return _single_source_rows(rows, max_results), info
+
+
+def _single_source_rows(rows, max_results):
+    for it in rows:
+        it.setdefault("sources", [it.get("source", "")])
+        it.setdefault("source_urls", {it.get("source", ""): it.get("url", "")})
+        candidate = _cover_candidate(it)
+        it.setdefault("cover_candidates", [candidate] if candidate else [])
+    return rows[:max_results]
 
 
 async def search_source_status(query: str, mode: str, source: str,

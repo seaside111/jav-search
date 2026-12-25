@@ -612,18 +612,28 @@ async def search_list(query: str, mode: str, proxy: Optional[str] = None, max_re
     return rows
 
 
+async def app_search_rows(query: str, mode: str, max_results: int, page: int | None = None):
+    num = javdb_app.fc2_number(query)
+    term, zone = (f"FC2-{num}", "fc2") if num else (query, "all")
+    if page is None:
+        movies = await asyncio.to_thread(javdb_app.fetch_search, term, max_results, zone=zone)
+        info = {}
+    else:
+        movies, info = await asyncio.to_thread(javdb_app.search_page, term, zone, page,
+                                               min(max_results, javdb_app.SEARCH_PAGE_SIZE))
+    rows = [row for movie in movies if (row := _app_row(movie))]
+    if mode == "code":
+        normalized = _app_code_key(f"FC2-PPV-{num}" if num else query)
+        rows = [row for row in rows if _app_code_key(row["code"]) == normalized]
+    return rows, info
+
+
 async def search_list_status(query: str, mode: str, proxy: Optional[str] = None,
                              max_results: int = 300, *, allow_app: bool = False) -> tuple[list[dict], str]:
     """Return list results and the source status needed by the monitor."""
     use_app = allow_app and app_enabled()
     if mode != "actor" and use_app:
-        num = javdb_app.fc2_number(query)
-        movies = await asyncio.to_thread(javdb_app.fetch_search, f"FC2-{num}" if num else query, max_results,
-                                         zone="fc2" if num else "all")
-        rows = [row for movie in movies if (row := _app_row(movie))]
-        if mode == "code":
-            normalized = _app_code_key(f"FC2-PPV-{num}" if num else query)
-            rows = [row for row in rows if _app_code_key(row["code"]) == normalized]
+        rows, _ = await app_search_rows(query, mode, max_results)
         return rows, "ok"
     f = "actor" if mode == "actor" else "all"
     search_base = f"{JAVDB_BASE}/search?q={query}&f={f}"

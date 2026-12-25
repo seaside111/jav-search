@@ -212,7 +212,14 @@ func send(req request) response {
 		if err != nil {
 			return failed(err)
 		}
-		return movieList(result.Data)
+		out := movieList(result.Data)
+		// Forward explicit pagination hints only, never unrelated search dimensions.
+		for _, key := range []string{"has_more", "total_pages"} {
+			if raw := result.Data[key]; len(raw) > 0 {
+				out[key] = raw
+			}
+		}
+		return out
 	case "detail":
 		movie, err := client.GetMovie(ctx, req.MovieID)
 		if err != nil {

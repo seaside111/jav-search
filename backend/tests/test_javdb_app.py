@@ -389,6 +389,48 @@ class AppRequestBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.client.assert_called_once()
         self.assertEqual(self.client.call_args.args[0], "search")
 
+    async def test_app_search_pages_preserve_server_order_and_cache(self):
+        import main
+        movies = [{**MOVIE, "id": f"M{i}", "number": f"TEST-{i:03d}"} for i in range(65)]
+        self.client.side_effect = [
+            {"status": "ok", "movies": movies},
+            {"status": "ok", "movies": [MOVIE, MOVIE], "total_pages": 2},
+        ]
+        req = main.SearchRequest(query="test", mode="keyword", search_source="javdb_api")
+        first = await main.api_search(req)
+        self.assertEqual(first["total"], 65)
+        self.assertTrue(first["has_more"])
+        req.page = 2
+        second = await main.api_search(req)
+        self.assertEqual(second["total"], 1)
+        self.assertFalse(second["has_more"])
+        self.assertNotEqual(first["page_key"], second["page_key"])
+        self.assertEqual(await main.api_search(req), second)
+        self.assertEqual([(c.kwargs["page"], c.kwargs["limit"]) for c in self.client.call_args_list],
+                         [(1, 60), (2, 60)])
+
+    async def test_app_search_short_filtered_page_and_failure(self):
+        import main
+        self.client.side_effect = [
+            {"status": "ok", "movies": [{**MOVIE, "number": "TEST-002"}]},
+            {"status": "ok", "movies": [MOVIE]},
+            {"status": "request_timeout"},
+            {"status": "ok", "movies": []},
+        ]
+        req = main.SearchRequest(query="TEST-001", search_source="javdb_api")
+        first = await main.api_search(req)
+        self.assertEqual(first["results"], [])
+        self.assertTrue(first["has_more"])
+        req.page = 2
+        self.assertEqual((await main.api_search(req))["results"][0]["code"], "TEST-001")
+        req.page = 3
+        self.assertFalse((await main.api_search(req))["success"])
+        req.page = 4
+        self.assertFalse((await main.api_search(req))["has_more"])
+        req.search_source = "all"
+        with self.assertRaises(main.HTTPException):
+            await main.api_search(req)
+
     async def test_explicit_search_channel_applies_to_list_and_opened_detail(self):
         import main
         self.client.return_value = {"status": "ok", "movies": [MOVIE]}
@@ -405,7 +447,7 @@ class AppRequestBudgetTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["results"][0]["source"], "JavDB")
             self.assertEqual(result["total"], 1)
             self.assertEqual(self.client.call_args.args[0], "search")
-            self.assertEqual(self.client.call_args.kwargs["limit"], 20)
+            self.assertEqual(self.client.call_args.kwargs["limit"], 60)
             web.assert_awaited_once()
             independent.assert_not_awaited()
             await main.api_search(main.SearchRequest(query="TEST-001", search_source="fc2"))

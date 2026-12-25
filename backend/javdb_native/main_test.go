@@ -189,7 +189,7 @@ func TestCatalogCompatibility(t *testing.T) {
 			if r.URL.Path == "/api/v2/search" && (r.FormValue("q") != "A+B" || r.FormValue("movie_type") != "3") {
 				t.Error("lost FC2 search parameters")
 			}
-			io.WriteString(w, `{"success":1,"data":{"movies":[{"id":"Example","movie_type":3}],"actors":[]}}`)
+			io.WriteString(w, `{"success":1,"data":{"movies":[{"id":"Example","movie_type":3}],"actors":[],"has_more":false,"total_pages":2}}`)
 		case "/api/v4/movies/Example":
 			details.Add(1)
 			io.WriteString(w, `{"success":1,"data":{"movie":{"id":"Example","preview_video_url":"preview"}}}`)
@@ -217,6 +217,10 @@ func TestCatalogCompatibility(t *testing.T) {
 		}
 		switch op {
 		case "browse", "search":
+			if op == "search" && (string(res["has_more"].(json.RawMessage)) != "false" ||
+				string(res["total_pages"].(json.RawMessage)) != "2" || res["actors"] != nil) {
+				t.Fatal("search pagination fields were lost or unrelated dimensions leaked")
+			}
 			if len(fields.Movies) != 1 || fields.Movies[0]["movie_type"] != float64(3) {
 				t.Fatalf("%s dropped original fields", op)
 			}

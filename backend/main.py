@@ -15,13 +15,13 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response as FastResp
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, SecretStr
+from pydantic import BaseModel, Field, SecretStr
 
 # 确保 backend 目录在 Python 路径中
 sys.path.insert(0, str(Path(__file__).parent))
 
 from scrapers import (
-    search, enrich, get_latest, detect_search_mode,
+    search, search_app_page, enrich, get_latest, detect_search_mode,
     SEARCH_MODE_CODE, SEARCH_MODE_ACTOR, SEARCH_MODE_KEYWORD,
 )
 from scrapers import javdb as javdb_scraper
@@ -47,8 +47,8 @@ _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.9"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.9"
+    _IMAGE_VERSION = "1.4.7.10"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.10"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -196,6 +196,7 @@ async def api_auth_status(request: Request):
 # ──────────────────────────────────────────────
 
 class SearchRequest(BaseModel):
+    page: int = Field(default=1, ge=1, le=MAX_RESULTS_HARD_CAP)
     query: str
     mode: Optional[str] = "auto"   # auto | code | actor | keyword
     sources: Optional[list[str]] = None
@@ -711,6 +712,8 @@ async def api_search(req: SearchRequest):
     enabled = config.get("sources", ["javbus", "javdb"])
     sources = req.sources or enabled
     selected = req.search_source
+    if req.page != 1 and selected != "javdb_api":
+        raise HTTPException(status_code=400, detail="仅单选 JavDB API 支持远程翻页")
     if selected != "all":
         source = "javdb" if selected in ("javdb_api", "javdb_web") else selected
         if source not in enabled:
@@ -730,20 +733,24 @@ async def api_search(req: SearchRequest):
     if selected == "javdb_api" and mode == SEARCH_MODE_ACTOR:
         raise HTTPException(status_code=400, detail="此处 JavDB API 按影片搜索，按演员查找请选 JavDB 网页")
 
+    page_info = {}
     try:
-        results = await search(
-            query=req.query.strip(),
-            mode=mode,
-            proxy=proxy,
-            sources=sources,
-            max_results=max_results,
-            interactive=selected in ("all", "javdb_api"),
-        )
+        if selected == "javdb_api":
+            results, page_info = await search_app_page(req.query.strip(), mode, max_results, req.page)
+            page_info["max_results"] = max_results
+            if req.page >= MAX_RESULTS_HARD_CAP or (req.page == 1 and len(results) >= max_results):
+                page_info["has_more"] = False
+        else:
+            results = await search(
+                query=req.query.strip(), mode=mode, proxy=proxy, sources=sources,
+                max_results=max_results, interactive=selected == "all",
+            )
         if selected == "javdb_web":
             for row in results:
                 row["javdb_web"] = True
         return {
-            "success": True,
+            **page_info,
+            "success": not page_info.get("search_error"),
             "mode": mode,
             "javdb_app_status": app_status() if config.get("javdb_app_enabled") else "",
             "total": len(results),
