@@ -42,7 +42,7 @@ from pydantic import BaseModel
 
 from config_manager import load as load_config
 from scrapers import cached_scrape_detail, search, search_source_status, SEARCH_MODE_CODE
-from translator import translate
+from translator import has_repeated_translation, translate
 
 router = APIRouter(prefix="/api/library")
 
@@ -1105,6 +1105,22 @@ def _has_jp(text: str) -> bool:
 
 def _has_kana(text: str) -> bool:
     return bool(_KANA_RE.search(text or ""))
+
+
+async def _translate_scrape_text(text: str, field: str, code: str, provider: str, config: dict) -> str:
+    if not _has_jp(text):
+        return text
+    reply = await translate(text=text, provider=provider, config=config,
+                            from_lang="ja" if _has_kana(text) else "auto")
+    translated = (reply.get("result") or "").strip()
+    if reply.get("success") and translated:
+        if not has_repeated_translation(text, translated):
+            return translated
+        reason = "译文出现异常连续重复"
+    else:
+        reason = reply.get("error") or "服务未返回译文"
+    _log(f"翻译失败（保留原文）：{code} {field}（{provider}）— {reason}")
+    return text
 
 
 def _safe_name(name: str) -> str:
@@ -2651,21 +2667,10 @@ async def _scrape_one(filepath: str, overwrite: bool, config: dict) -> dict:
     if not translate_on:
         _log(f"刮削翻译已关闭，标题/简介保留日文原文：{code}")
     else:
-        async def _tr(text: str, what: str) -> str:
-            # 空或不含日文：原样返回（不强译、不混日文）；翻译失败也回退原文
-            if not text or not _has_jp(text):
-                return text
-            r = await translate(text=text, provider=provider, config=config)
-            if r.get("success") and (r.get("result") or "").strip():
-                return r["result"].strip()
-            _log(f"翻译失败（保留原文）：{code} {what} — {r.get('error', '')}")
-            return text
-
         if (name_part and _has_jp(name_part)) or (desc and _has_jp(desc)):
             _log(f"翻译（标题/简介各自独立）：{code}（服务 {provider}）")
-            name_zh = await _tr(name_part, "标题")
-            plot_zh = await _tr(desc, "简介")
-            _log(f"翻译完成：{code} → 片名《{name_zh[:40]}》")
+            name_zh = await _translate_scrape_text(name_part, "标题", code, provider, config)
+            plot_zh = await _translate_scrape_text(desc, "简介", code, provider, config)
         else:
             _log(f"无需翻译（无日文片名/简介）：{code}")
 
@@ -2771,10 +2776,8 @@ async def _scrape_one(filepath: str, overwrite: bool, config: dict) -> dict:
     # 之后才由 _archive_folder_name 分字段拼接，禁止把“标题 + 演员”整体翻译。
     if (config.get("scrape_folder_naming") in {"code_title", "code_title_actor"}
             and config.get("scrape_folder_title_translate", False)
-            and name_part and _has_jp(name_part) and name_zh == name_part):
-        translated = await translate(text=name_part, provider=provider, config=config)
-        if translated.get("success") and (translated.get("result") or "").strip():
-            folder_title = translated["result"].strip()
+            and not translate_on):
+        folder_title = await _translate_scrape_text(name_part, "文件夹标题", code, provider, config)
     actor_images_saved = 0
     if (config.get("scrape_actor_images_enabled", False)
             or config.get("emby_actor_sync_enabled", False)) and config.get("actor_scrape_auto", True):

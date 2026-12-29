@@ -26,7 +26,9 @@ from scrapers import (
 )
 from scrapers import javdb as javdb_scraper
 from scrapers import fc2 as fc2_scraper
-from translator import translate
+from translator import (
+    TRANSLATION_SECRET_FIELDS, translate, translation_models, translation_provider_config,
+)
 from config_manager import load as load_config, save as save_config, MAX_RESULTS_HARD_CAP
 import jackett
 from jackett import search_jackett
@@ -47,8 +49,8 @@ _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 try:
     _IMAGE_VERSION = _VERSION_FILE.read_text(encoding="utf-8").strip()
 except (OSError, UnicodeError):
-    _IMAGE_VERSION = "1.4.7.12"
-APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.12"
+    _IMAGE_VERSION = "1.4.7.13"
+APP_VERSION = _IMAGE_VERSION.lstrip("vV") or "1.4.7.13"
 # 版本更新检测用的 GitHub 仓库（owner/repo）
 GITHUB_REPO = "seaside111/jav-search"
 
@@ -230,6 +232,12 @@ class TranslateRequest(BaseModel):
     provider: Optional[str] = None
     from_lang: str = "auto"
     to_lang: str = "zh"
+
+
+class TranslationSettingsRequest(BaseModel):
+    provider: str
+    settings: dict[str, str]
+    timeout_seconds: int = 30
 
 
 class JackettSearchRequest(BaseModel):
@@ -1099,6 +1107,28 @@ async def api_translate(req: TranslateRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _translation_preview_config(req: TranslationSettingsRequest) -> dict:
+    config = load_config()
+    provider = req.provider
+    saved = translation_provider_config(config, provider)
+    settings = dict(req.settings)
+    for key in TRANSLATION_SECRET_FIELDS & settings.keys():
+        if settings[key].startswith("***"):
+            settings[key] = saved.get(key, "")
+    return {**config, "translate_provider_configs": {provider: {**saved, **settings}},
+            "translate_timeout_seconds": req.timeout_seconds}
+
+
+@app.post("/api/translate/test")
+async def api_test_translation(req: TranslationSettingsRequest):
+    return await translate("今日はいい天気ですね。", req.provider, _translation_preview_config(req))
+
+
+@app.post("/api/translate/models")
+async def api_translation_models(req: TranslationSettingsRequest):
+    return await translation_models(req.provider, _translation_preview_config(req))
+
+
 @app.get("/api/config")
 async def api_get_config():
     config = load_config()
@@ -1112,18 +1142,24 @@ async def api_get_config():
             v = safe_config[key]
             safe_config[key] = "***" + v[-4:] if len(v) > 4 else "****"
     # 新翻译配置是嵌套结构，所有常见密钥字段都必须递归脱敏。
-    secret_fields = {"api_key", "secret_key", "app_secret", "access_key_secret", "subscription_key"}
     def mask_nested(value):
         if not isinstance(value, dict):
             return value
         masked = {}
         for key, item in value.items():
-            if key in secret_fields and isinstance(item, str) and item:
+            if key in TRANSLATION_SECRET_FIELDS and isinstance(item, str) and item:
                 masked[key] = "***" + item[-4:] if len(item) > 4 else "****"
             else:
                 masked[key] = mask_nested(item)
         return masked
-    safe_config["translate_provider_configs"] = mask_nested(config.get("translate_provider_configs") or {})
+    nested = config.get("translate_provider_configs") or {}
+    visible_settings = {}
+    for provider, settings in nested.items():
+        if isinstance(settings, dict):
+            effective = translation_provider_config(config, provider)
+            settings = {**settings, **{field: effective[field] for field in ("model", "base_url") if field in settings}}
+        visible_settings[provider] = settings
+    safe_config["translate_provider_configs"] = mask_nested(visible_settings)
     # 禁止缓存，确保保存后立即读到最新设置
     return JSONResponse(content=safe_config, headers={"Cache-Control": "no-store"})
 
@@ -1141,20 +1177,13 @@ async def api_set_config(req: ConfigUpdateRequest, refresh_monitor: bool = True)
 
     # 嵌套密钥若仍是脱敏占位符，则从原配置恢复；非密钥字段正常更新。
     if isinstance(update.get("translate_provider_configs"), dict):
-        current_nested = config.get("translate_provider_configs") or {}
-        secret_fields = {"api_key", "secret_key", "app_secret", "access_key_secret", "subscription_key"}
-        def restore_masked(incoming, current):
-            result = {}
-            for nested_key, value in incoming.items():
-                old_value = current.get(nested_key) if isinstance(current, dict) else None
-                if isinstance(value, dict):
-                    result[nested_key] = restore_masked(value, old_value if isinstance(old_value, dict) else {})
-                elif nested_key in secret_fields and isinstance(value, str) and value.startswith("***"):
-                    result[nested_key] = old_value or ""
-                else:
-                    result[nested_key] = value
-            return result
-        update["translate_provider_configs"] = restore_masked(update["translate_provider_configs"], current_nested)
+        for provider, settings in update["translate_provider_configs"].items():
+            if not isinstance(settings, dict):
+                continue
+            saved = translation_provider_config(config, provider)
+            for key in TRANSLATION_SECRET_FIELDS & settings.keys():
+                if isinstance(settings[key], str) and settings[key].startswith("***"):
+                    settings[key] = saved.get(key, "")
 
     config.update(update)
     try:

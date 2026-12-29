@@ -665,7 +665,7 @@
     </select>
     <button class="btn" id="searchBtn" onclick="doSearch()">搜索</button>
   </div>
-  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.12</div>
+  <div class="version-chip" id="versionChip" title="当前版本">v1.4.7.13</div>
   <button class="btn-icon" onclick="openTasks()">任务</button>
   <button class="btn-icon" onclick="openSettings()">
     <svg width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -971,7 +971,7 @@
         <div class="setting-group">
           <h3 id="translateProviderTitle">渠道 API 配置</h3>
           <div id="translateProviderFields"></div>
-          <span class="setting-hint">只展示当前渠道，切换渠道时已填写内容会保留。API 地址与模型可覆盖，便于兼容代理网关和自建中转站。</span>
+          <span class="setting-hint">测试使用当前填写的渠道配置和已保存的网络代理。保存设置后，所选渠道和模型用于实际翻译。</span>
         </div>
       </div>
 
@@ -1379,18 +1379,18 @@ let renderedTranslateProvider = 'baidu';
 const TRANSLATE_PROVIDER_SCHEMAS = {
   baidu: {name:'百度翻译', fields:[['app_id','APP ID'],['secret_key','Secret Key','password']]},
   aliyun: {name:'阿里云翻译', fields:[['access_key_id','Access Key ID'],['access_key_secret','Access Key Secret','password']]},
-  deepl: {name:'DeepL', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api-free.deepl.com']]},
+  deepl: {name:'DeepL', fields:[['api_key','API Key','password'],['base_url','API 地址（留空按密钥选择 Free / Pro）']]},
   youdao: {name:'有道翻译', fields:[['app_key','应用 ID'],['app_secret','应用密钥','password'],['base_url','API 地址','text','https://openapi.youdao.com/v2/api']]},
   microsoft: {name:'Microsoft Translator', fields:[['subscription_key','订阅密钥','password'],['region','资源区域（可选）'],['base_url','API 地址','text','https://api.cognitive.microsofttranslator.com']]},
   google: {name:'Google Cloud Translation', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://translation.googleapis.com']]},
-  openai: {name:'ChatGPT / OpenAI', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.openai.com/v1'],['model','模型','text','gpt-4.1-mini']]},
-  deepseek: {name:'DeepSeek', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.deepseek.com'],['model','模型','text','deepseek-v4-flash']]},
-  claude: {name:'Claude', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.anthropic.com'],['model','模型','text','claude-sonnet-4-5']]},
-  grok: {name:'Grok / xAI', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.x.ai/v1'],['model','模型','text','grok-4.5']]},
-  gemini: {name:'Gemini', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://generativelanguage.googleapis.com/v1beta'],['model','模型','text','gemini-2.5-flash']]},
-  openrouter: {name:'OpenRouter', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://openrouter.ai/api/v1'],['model','模型','text','google/gemini-2.5-flash']]},
-  siliconflow: {name:'硅基流动', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.siliconflow.cn/v1'],['model','模型','text','deepseek-ai/DeepSeek-V3.2']]},
-  custom_openai: {name:'自定义 OpenAI 兼容中转站', fields:[['api_key','API Key','password'],['base_url','API 地址'],['model','模型']]},
+  openai: {name:'ChatGPT / OpenAI', modelList:true, fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.openai.com/v1'],['model','模型','text','gpt-6-luna']]},
+  deepseek: {name:'DeepSeek', modelList:true, fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.deepseek.com'],['model','模型','text','deepseek-flash']]},
+  claude: {name:'Claude', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.anthropic.com'],['model','模型','text','claude-sonnet-4-6']]},
+  grok: {name:'Grok / xAI', modelList:true, fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.x.ai/v1'],['model','模型','text','grok-4.5']]},
+  gemini: {name:'Gemini', fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://generativelanguage.googleapis.com/v1beta'],['model','模型','text','gemini-3.5-flash-lite']]},
+  openrouter: {name:'OpenRouter', modelList:true, fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://openrouter.ai/api/v1'],['model','模型','text','google/gemini-3.5-flash-lite']]},
+  siliconflow: {name:'硅基流动', modelList:true, fields:[['api_key','API Key','password'],['base_url','API 地址','text','https://api.siliconflow.cn/v1'],['model','模型','text','deepseek-ai/DeepSeek-V3.2']]},
+  custom_openai: {name:'自定义 OpenAI 兼容中转站', modelList:true, fields:[['api_key','API Key','password'],['base_url','API 地址'],['model','模型']]},
 };
 
 function stashTranslateProviderFields() {
@@ -1409,10 +1409,80 @@ function renderTranslateProviderFields(provider) {
   const schema = TRANSLATE_PROVIDER_SCHEMAS[renderedTranslateProvider];
   const values = translateProviderConfigs[renderedTranslateProvider] || {};
   document.getElementById('translateProviderTitle').textContent = `${schema.name} API 配置`;
-  document.getElementById('translateProviderFields').innerHTML = schema.fields.map(([key,label,type='text',fallback='']) => `
-    <div class="setting-row"><label class="setting-label">${label}</label>
+  const fields = document.getElementById('translateProviderFields');
+  fields.innerHTML = schema.fields.map(([key,label,type='text',fallback='']) => `
+    <div class="setting-row"><label class="setting-label" for="cfgTranslate_${key}">${label}</label>
       <input class="setting-input" id="cfgTranslate_${key}" type="${type}" value="${escAttr(values[key] ?? fallback)}" placeholder="${escAttr(fallback)}">
-    </div>`).join('');
+    </div>`).join('') + `
+    ${schema.modelList ? `<div id="translateModelChoices" class="setting-row" hidden style="display:none">
+      <label class="setting-label" for="translateModelList">从列表选择模型</label>
+      <select class="setting-input" id="translateModelList" onchange="selectTranslationModel(this)"></select>
+    </div>` : ''}
+    <div class="setting-row">
+      <div>
+        ${schema.modelList ? '<button class="btn" type="button" onclick="inspectTranslation(\'models\', this)">获取模型列表</button>' : ''}
+        <button class="btn" type="button" onclick="inspectTranslation('test', this)">测试翻译</button>
+      </div>
+      <span class="setting-hint" id="translateModelStatus" role="status"></span>
+      <span class="setting-hint" id="translateTestStatus" role="status"></span>
+    </div>`;
+  fields.querySelectorAll('input').forEach(input => input.addEventListener('input', () => {
+    fields.querySelector('#translateTestStatus').textContent = '';
+    if (input.id !== 'cfgTranslate_model') {
+      fields.querySelector('#translateModelStatus').textContent = '';
+      const choices = fields.querySelector('#translateModelChoices');
+      if (choices) choices.style.display = 'none';
+    }
+  }));
+}
+
+function selectTranslationModel(select) {
+  if (!select.value) return;
+  const field = document.getElementById('cfgTranslate_model');
+  field.value = select.value;
+  field.dispatchEvent(new Event('input'));
+}
+
+async function inspectTranslation(action, button) {
+  const provider = renderedTranslateProvider;
+  const settings = Object.fromEntries(TRANSLATE_PROVIDER_SCHEMAS[provider].fields.map(([key]) =>
+    [key, document.getElementById(`cfgTranslate_${key}`).value.trim()]));
+  const loadingModels = action === 'models';
+  const status = document.getElementById(loadingModels ? 'translateModelStatus' : 'translateTestStatus');
+  const fields = Object.entries(settings).filter(([key]) => !loadingModels || key !== 'model');
+  const isCurrent = () => status.isConnected && fields.every(([key, value]) =>
+    document.getElementById(`cfgTranslate_${key}`)?.value.trim() === value);
+  button.disabled = true;
+  status.textContent = loadingModels ? '正在获取模型列表…' : '正在测试日文到简体中文…';
+  try {
+    const response = await fetch(`${API}/api/translate/${action}`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({provider, settings, timeout_seconds: parseInt(document.getElementById('cfgTranslateTimeout').value, 10) || 30}),
+    });
+    const data = await safeJson(response);
+    if (!isCurrent()) return;
+    if (!data.success) {
+      status.textContent = data.error || '请求失败，请检查渠道配置';
+      return;
+    }
+    if (!loadingModels) {
+      status.textContent = '测试成功 · ' + data.result;
+      return;
+    }
+    const select = document.getElementById('translateModelList');
+    select.replaceChildren(new Option('请选择模型', ''), ...data.models.map(({id, name}) =>
+      new Option(id === name ? id : `${name} · ${id}`, id)));
+    const current = document.getElementById('cfgTranslate_model').value.trim();
+    if (data.models.some(({id}) => id === current)) select.value = current;
+    document.getElementById('translateModelChoices').style.display = data.models.length ? 'flex' : 'none';
+    document.getElementById('translateModelChoices').hidden = !data.models.length;
+    const balances = (data.account || []).map(({label, amount, currency}) => `${label} ${amount} ${currency}`);
+    status.textContent = [data.models.length ? `已获取 ${data.models.length} 个模型` : '此渠道未返回可选模型', ...balances].join(' · ');
+  } catch (err) {
+    if (isCurrent()) status.textContent = '请求失败 · ' + err.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function changeTranslateProvider() {
@@ -3367,10 +3437,10 @@ async function openSettings() {
     // 将旧版百度/阿里配置映射到新分组，用户升级后不用重新填写。
     translateProviderConfigs.baidu = {...(translateProviderConfigs.baidu || {})};
     translateProviderConfigs.aliyun = {...(translateProviderConfigs.aliyun || {})};
-    if (!translateProviderConfigs.baidu.app_id) translateProviderConfigs.baidu.app_id = cfg.baidu_app_id || '';
-    if (!translateProviderConfigs.baidu.secret_key) translateProviderConfigs.baidu.secret_key = cfg.baidu_secret_key || '';
-    if (!translateProviderConfigs.aliyun.access_key_id) translateProviderConfigs.aliyun.access_key_id = cfg.aliyun_access_key_id || '';
-    if (!translateProviderConfigs.aliyun.access_key_secret) translateProviderConfigs.aliyun.access_key_secret = cfg.aliyun_access_key_secret || '';
+    translateProviderConfigs.baidu.app_id ??= cfg.baidu_app_id || '';
+    translateProviderConfigs.baidu.secret_key ??= cfg.baidu_secret_key || '';
+    translateProviderConfigs.aliyun.access_key_id ??= cfg.aliyun_access_key_id || '';
+    translateProviderConfigs.aliyun.access_key_secret ??= cfg.aliyun_access_key_secret || '';
     const savedProvider = TRANSLATE_PROVIDER_SCHEMAS[cfg.default_translate_provider] ? cfg.default_translate_provider : 'baidu';
     document.getElementById('cfgDefaultProvider').value = savedProvider;
     document.getElementById('cfgTranslateTimeout').value = cfg.translate_timeout_seconds || 30;
@@ -4758,7 +4828,7 @@ async function checkVersion() {
   try {
     const resp = await fetch(`${API}/api/version`, { cache: 'no-store' });
     const d = await safeJson(resp);
-      chip.textContent = 'v' + (d.current || '1.4.7.12');
+      chip.textContent = 'v' + (d.current || '1.4.7.13');
     if (d.update_available && d.latest) {
       chip.classList.add('has-update', 'clickable');
       chip.title = `发现新版本 ${d.latest}（当前 v${d.current}）— 点击查看`;
